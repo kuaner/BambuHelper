@@ -30,6 +30,7 @@ struct DisplaySettings {
   bool     invertColors;
   bool     cydPanelClassic;
   bool     cyd32eVariant;
+  uint8_t  backlightPin;
   uint8_t  roundSkin;
   uint8_t  cardStyle;
   uint8_t  cardLeft;
@@ -44,6 +45,7 @@ struct DisplaySettings {
   bool     hideClockDate;
   bool     showClockInfo;
   bool     amsTrayTypes;
+  bool     amsGrams;
   bool     buttonPowerControl;
   uint8_t  gestTap;
   uint8_t  gestDouble;

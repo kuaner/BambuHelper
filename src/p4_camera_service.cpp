@@ -638,24 +638,23 @@ void initP4CameraService() {
   if (!publishedImage) {
     publishedImage = SpscLatest<ImageFrame>::createExternal();
   }
-  registerP4CameraRoutes();
 }
 
 void registerP4CameraRoutes() {
   // Registration is cheap; the persistent worker starts with the runtime after
   // configuration snapshots are ready, not in the HTTP callback.
-  server.on("/camera/credentials", HTTP_POST, credentials);
-  server.on("/camera/credentials", HTTP_DELETE, [] {
+  onG("/camera/credentials", HTTP_POST, credentials);
+  onG("/camera/credentials", HTTP_DELETE, [] {
     const bool ok = p4CloudDeleteCredentials();
     trigger.fetch_add(1);
     reply(ok ? 202 : 503, ok ? "removal_queued" : "storage_unavailable");
   });
-  server.on("/camera/capture", HTTP_POST, [] {
+  onG("/camera/capture", HTTP_POST, [] {
     trigger.fetch_add(1);
     reply(202, "capture_queued");
   });
-  server.on("/camera/status", HTTP_GET, httpStatus);
-  server.on("/camera/automatic", HTTP_POST, [] {
+  onG("/camera/status", HTTP_GET, httpStatus);
+  onG("/camera/automatic", HTTP_POST, [] {
     const bool enabled = server.arg("enabled") == "1";
     const bool ok = p4CloudSetAutomatic(enabled);
     if (ok) trigger.fetch_add(1);

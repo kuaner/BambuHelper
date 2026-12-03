@@ -632,8 +632,8 @@ static LGFX_SC05X _tft_instance;
 //     and NO initDisplay() reset block is needed (ws_lcd_350 pulses a TCA9554).
 //   - CS is hardwired on the board (the datasheet exposes no LCD_CS), so pin_cs = -1.
 // invert = true: ST7796 IPS, same assumption as ws_lcd_350 (UNTESTED on hardware -
-// flip if colors come out inverted). freq_write can be dropped to 20MHz for first
-// bring-up if the parallel bus is unstable, then raised.
+// flip if colors come out inverted). freq_write is 20MHz: some panels latch nothing
+// at 40MHz (#214).
 class LGFX_SC01PLUS : public lgfx::LGFX_Device {
   lgfx::Panel_ST7796   _panel;
   lgfx::Bus_Parallel8  _bus;
@@ -642,7 +642,7 @@ public:
     {
       auto cfg = _bus.config();
       cfg.port       = 0;          // LCD_CAM (only 0 on ESP32-S3)
-      cfg.freq_write = 40000000;
+      cfg.freq_write = 20000000;   // 40MHz blanks some panels (#214)
       cfg.pin_wr     = 47;         // LCD_WR
       cfg.pin_rd     = -1;
       cfg.pin_rs     = 0;          // LCD_RS (D/C)
@@ -698,9 +698,133 @@ public:
     // databus class hard-codes them at construction anyway.
     setPanel(&_panel);
   }
-  lgfx::Panel_AXS15231B_AGFX* panelAXS() { return &_panel; }
+  lgfx::Panel_AXS15231B_AGFX* framePanel() { return &_panel; }
 };
 static LGFX_JC3248W535 _tft_instance;
+#elif defined(BOARD_IS_AMOLED175)
+// --- Waveshare ESP32-S3-Touch-AMOLED-1.75 (CO5300 466x466 round, QSPI) -------
+// Native LovyanGFX Panel_CO5300 over quad Bus_SPI. The stock class is shaped for
+// a LilyGO 502x410 panel, so geometry and the init list are overridden with the
+// values from Waveshare's BSP (esp32_s3_touch_amoled_1_75.c): 466x466 visible,
+// column gap 6 (CASET 6..471), row gap 0.
+//
+// Drawing never reaches this panel directly. Panel_AMOLED drops any draw with an
+// odd x or odd width, and LovyanGFX's own AMOLED framebuffer rounds its row
+// stride up to 468 px while flushing with a 466 px stride (sheared image). So
+// display_ui renders into a 466x466 PSRAM sprite (PANEL_CO5300_FRAME_SPRITE) and
+// pushFrame() streams it here at rotation 0. Rotation is applied to the sprite.
+#include <lgfx/v1/panel/Panel_CO5300.hpp>
+
+class Panel_CO5300_466 : public lgfx::Panel_CO5300 {
+public:
+  Panel_CO5300_466() {
+    _cfg.memory_width  = _cfg.panel_width  = 466;
+    _cfg.memory_height = _cfg.panel_height = 466;
+  }
+
+  const uint8_t* getInitCommands(uint8_t listno) const override {
+    static constexpr uint8_t list0[] = {
+      0xFE, 1, 0x20,                         // page 0x20: Waveshare panel tuning
+      0x19, 1, 0x10,
+      0x1C, 1, 0xA0,
+      0xFE, 1, 0x00,                         // page 0
+      0xC4, 1, 0x80,                         // QSPI mode
+      0x3A, 1, 0x55,                         // RGB565
+      0x35, 1, 0x00,                         // TE on
+      0x53, 1, 0x20,
+      0x51, 1, 0xC8,                         // brightness (setBacklight takes over)
+      0x63, 1, 0xFF,
+      0x2A, 4, 0x00, 0x06, 0x01, 0xD7,       // CASET 6..471
+      0x2B, 4 | CMD_INIT_DELAY, 0x00, 0x00, 0x01, 0xD1, 120,  // RASET 0..465
+      0x11, CMD_INIT_DELAY, 255,             // sleep out, 500 ms
+      0x29, CMD_INIT_DELAY, 20,              // display on
+      0xFF, 0xFF
+    };
+    return (listno == 0) ? list0 : nullptr;
+  }
+
+  // Stream a full native-orientation frame (RGB565 as LovyanGFX stores it,
+  // stride == panel width). Rows are staged through internal DMA buffers
+  // because the source lives in PSRAM - same scheme as
+  // Panel_AMOLED_Framebuffer::display(), with the correct stride.
+  bool pushFrame(const uint8_t* src) {
+    static constexpr uint32_t ROWS = 4;
+    const uint32_t w = _cfg.panel_width, h = _cfg.panel_height;
+    const size_t rowBytes = w * 2;
+    uint8_t* buf[2] = { _bus->getDMABuffer(rowBytes * ROWS),
+                        _bus->getDMABuffer(rowBytes * ROWS) };
+    if (!buf[0] || !buf[1]) return false;   // DMA heap starved: retry next tick
+
+    beginTransaction();
+    setWindow(0, 0, w - 1, h - 1);
+    start_qspi();
+    uint32_t y = 0;
+    for (int i = 0; y < h; ++i) {
+      const uint32_t n = (h - y) < ROWS ? (h - y) : ROWS;
+      uint8_t* lb = buf[i & 1];
+      memcpy(lb, src + y * rowBytes, n * rowBytes);
+      _bus->writeBytes(lb, n * rowBytes, false, true);
+      y += n;
+    }
+    endTransaction();
+    return true;
+  }
+};
+
+class LGFX_AMOLED175 : public lgfx::LGFX_Device {
+  Panel_CO5300_466 _panel;
+  lgfx::Bus_SPI    _bus;
+public:
+  LGFX_AMOLED175() {
+    {
+      auto cfg = _bus.config();
+      cfg.spi_host    = SPI2_HOST;
+      cfg.spi_mode    = 0;
+      cfg.freq_write  = 40000000;
+      cfg.freq_read   = 16000000;
+      cfg.pin_sclk    = 38;
+      cfg.pin_io0     = 4;
+      cfg.pin_io1     = 5;
+      cfg.pin_io2     = 6;
+      cfg.pin_io3     = 7;
+      cfg.dma_channel = SPI_DMA_CH_AUTO;
+      _bus.config(cfg);
+      _panel.setBus(&_bus);
+    }
+    {
+      auto cfg = _panel.config();
+      cfg.pin_cs       = 12;
+      cfg.pin_rst      = 39;
+      cfg.panel_width  = 466;
+      cfg.panel_height = 466;
+      cfg.memory_width  = 466;
+      cfg.memory_height = 466;
+      cfg.offset_x     = 6;   // column gap; Panel_AMOLED adds it in setWindow()
+      cfg.offset_y     = 0;
+      cfg.readable     = false;
+      _panel.config(cfg);
+    }
+    setPanel(&_panel);
+  }
+  bool pushFrame(const void* src) {
+    return _panel.pushFrame(static_cast<const uint8_t*>(src));
+  }
+};
+static LGFX_AMOLED175 _tft_instance;
+#elif defined(BOARD_IS_ES3C35P)
+// --- LCDwiki ES3C35P + ST77922 320x480 QSPI ----------------------------------
+// Panel_ST77922_QSPI owns its SPI device (registers on 1 line, pixels on 4 - a
+// combination no stock LovyanGFX / Arduino_GFX bus can produce). Pins are fixed
+// inside the panel class: CS=10 SCLK=12 D0=11 D1=13 D2=14 D3=9.
+// Same frame-sprite contract as the JC3248W535 block above.
+#include "lgfx_panel_st77922_qspi.hpp"
+class LGFX_ES3C35P : public lgfx::LGFX_Device {
+  lgfx::Panel_ST77922_QSPI _panel;
+public:
+  LGFX_ES3C35P() { setPanel(&_panel); }
+  lgfx::Panel_ST77922_QSPI* framePanel() { return &_panel; }
+};
+static LGFX_ES3C35P _tft_instance;
 #elif defined(BOARD_IS_C3_ROUND)
 // --- ESP32-C3 Super Mini + GC9A01 1.28" round 240x240 ------------------------
 // Bare 7-pin SPI module, same wiring as the ST7789 C3 map (SCL=21, SDA=20,
@@ -1145,6 +1269,55 @@ public:
   }
 };
 static LGFX_ES3N28P _tft_instance;
+
+
+#elif defined(BOARD_IS_FNK0104S)
+// --- Freenove FNK0104S ESP32-S3 + 4.0" ST7796 SPI 320x480 --------------------
+// Hardware pinout confirmed with the working Freenove demo:
+//   SCLK=12, MOSI=11, CS=10, DC=46, BL=45; no MISO or LCD reset GPIO.
+// The panel's native geometry is 320x480. Landscape (480x320) is selected
+// through the normal display rotation setting (rotation 1 or 3).
+// FT6336 touch is handled by button_touch_focaltech.cpp on SDA=16/SCL=15.
+class LGFX_FNK0104S : public lgfx::LGFX_Device {
+  lgfx::Panel_ST7796 _panel;
+  lgfx::Bus_SPI      _bus;
+public:
+  LGFX_FNK0104S() {
+    {
+      auto cfg = _bus.config();
+      cfg.spi_host   = SPI2_HOST;
+      cfg.spi_mode   = 0;
+      cfg.freq_write = 40000000;  // start conservatively; hardware demo supports 80MHz
+      cfg.freq_read  = 16000000;
+      cfg.pin_sclk   = 12;
+      cfg.pin_mosi   = 11;
+      cfg.pin_miso   = -1;
+      cfg.pin_dc     = 46;
+      cfg.use_lock   = true;
+      _bus.config(cfg);
+      _panel.setBus(&_bus);
+    }
+    {
+      auto cfg = _panel.config();
+      cfg.pin_cs   = 10;
+      cfg.pin_rst  = -1;          // no dedicated LCD reset GPIO; rely on power-on reset
+      cfg.pin_busy = -1;
+      cfg.memory_width  = 320;
+      cfg.memory_height = 480;
+      cfg.panel_width   = 320;
+      cfg.panel_height  = 480;
+      cfg.offset_x      = 0;
+      cfg.offset_y      = 0;
+      cfg.offset_rotation = 0;
+      cfg.invert        = true;  // Freenove demo uses TFT_INVERSION_ON
+      cfg.rgb_order     = false;
+      cfg.readable      = false;
+      _panel.config(cfg);
+    }
+    setPanel(&_panel);
+  }
+};
+static LGFX_FNK0104S _tft_instance;
 
 #else
   #error "No board variant defined. Set BOARD_IS_<NAME> in your env's build_flags - see platformio.ini / boards/*.ini for the list of supported boards."

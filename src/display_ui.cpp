@@ -1,3 +1,4 @@
+#include "portal_auth.h"
 #include "display_ui.h"
 #include "display_p4.h"
 #include "display_gauges.h"
@@ -20,6 +21,8 @@
 #include "thumb_fetch.h"
 #include "hms_lookup.h"
 #include "wifi_manager.h"
+#include "touch_zones.h"
+#include "button.h"
 #include <WiFi.h>
 #include <time.h>
 #if PANEL_HAS_IO_EXPANDER
@@ -28,6 +31,13 @@
 #endif
 #include <new>   // placement new for CYD panel variant selection
 #include "p4_tasmota_stub.h"
+
+// Chamber Fan gauge default label: H2C/X2D feed it the exhaust fan (func 2),
+// H3C its real chamber fan (func 10).
+static const char* chamberFanDefaultLabel(const BambuState& s) {
+  const bool exhaust = (s.airductFuncs & (1u << 2)) && !(s.airductFuncs & (1u << 10));
+  return exhaust ? "Exhaust" : "Chamber";
+}
 
 // --- AMS label formatters (honor gaugeLabels.amsBase override) --------------
 // Centralized so every AMS draw site (grid, bars, sidebar captions, drying,
@@ -44,16 +54,43 @@ void formatAmsLetterLabel(char* out, size_t len, uint8_t unitIndex) {
   snprintf(out, len, "%s %c", gaugeLabelOr(gaugeLabels.amsBase, "AMS"), 'A' + unitIndex);
   utf8TrimPartial(out);
 }
+bool formatAmsSplitLabel(char* out, size_t len, const AmsState& ams, uint8_t unitIndex) {
+  if (!amsUnitIsSplit(ams, unitIndex)) return false;
+  const AmsUnit& u = ams.units[unitIndex];
+  const uint8_t n = u.trayCount ? u.trayCount : AMS_TRAYS_PER_UNIT;
+  if (n == 1) snprintf(out, len, "%u", u.trayBase + 1);
+  else        snprintf(out, len, "%u-%u", u.trayBase + 1, u.trayBase + n);
+  return true;
+}
+
+#if HAS_TOUCH_ZONES
+// AMS unit a gauge tile shows (humidity / temp / filament / bars), or -1.
+int8_t amsUnitOfGauge(uint8_t gt) {
+  if (gt >= GAUGE_AMS_HUM_1 && gt <= GAUGE_AMS_HUM_4)           return gt - GAUGE_AMS_HUM_1;
+  if (gt >= GAUGE_AMS_TEMP_1 && gt <= GAUGE_AMS_TEMP_4)         return gt - GAUGE_AMS_TEMP_1;
+  if (gt >= GAUGE_AMS_FILAMENT_1 && gt <= GAUGE_AMS_FILAMENT_4) return gt - GAUGE_AMS_FILAMENT_1;
+  if (gt >= GAUGE_AMS_BARS_1 && gt <= GAUGE_AMS_BARS_4)         return gt - GAUGE_AMS_BARS_1;
+  return -1;
+}
+
+// AMS gauge tile as a tap target. arg = gauge type (unique per tile).
+static void touchZoneAmsGauge(uint8_t gt, int16_t cx, int16_t cy, int16_t r) {
+  if (amsUnitOfGauge(gt) >= 0) touchZoneSet(TZ_AMS_GAUGE, gt, cx - r, cy - r, 2 * r, 2 * r);
+}
+#endif
 void formatAmsDryName(char* out, size_t len, bool isHT, uint8_t displayNum,
                       uint8_t dryDisplayIdx, uint8_t dryCount) {
   const char* base = gaugeLabelOr(gaugeLabels.amsBase, "AMS");
   char pfx[GAUGE_LABEL_LEN + 4];
   if (isHT) snprintf(pfx, sizeof(pfx), "%s HT", base);
   else      strlcpy(pfx, base, sizeof(pfx));
+  char num[8] = "";
+  // Bus ids past the AMS 1-4 range (AMS 3H = 32) are not a count.
+  if (isHT || displayNum <= AMS_TRAY_UNITS) snprintf(num, sizeof(num), " %u", displayNum);
   if (dryCount > 1)
-    snprintf(out, len, "%s %u  (%u/%u)", pfx, displayNum, dryDisplayIdx + 1, dryCount);
+    snprintf(out, len, "%s%s  (%u/%u)", pfx, num, dryDisplayIdx + 1, dryCount);
   else
-    snprintf(out, len, "%s %u", pfx, displayNum);
+    snprintf(out, len, "%s%s", pfx, num);
   utf8TrimPartial(out);
 }
 
@@ -117,14 +154,23 @@ lgfx::LGFX_Device& displayDevice() { return _tft_instance; }
 // Direct panel pointer for JC3248W535 sprite escape-hatch; nullptr on all
 // other boards so the extern declaration in display_ui.h is always satisfied.
 #if PANEL_REQUIRES_AXS_FRAME_SPRITE
-lgfx::Panel_AXS15231B_AGFX* g_axs_panel = _tft_instance.panelAXS();
+FramePanel* g_axs_panel = _tft_instance.framePanel();
+#else
+FramePanel* g_axs_panel = nullptr;
+#endif
 
+#if PANEL_HAS_FRAME_SPRITE
 // Full-frame PSRAM sprite. All BambuHelper draws are redirected here in
 // initDisplay() (via tft_ptr), then flushed to the panel once per loop()
-// tick via flushFrame(). The AXS15231B in QSPI mode cannot address
-// arbitrary Y per draw (see lgfx_panel_axs15231b_agfx.hpp), so a
-// framebuffer-and-single-raster-flush is the only reliable render path.
+// tick via flushFrame(). Neither panel on this path can take arbitrary
+// draws (see PANEL_HAS_FRAME_SPRITE in config.h), so a framebuffer-and-
+// single-raster-flush is the only reliable render path.
 static lgfx::LGFX_Sprite _frame_sprite(&_tft_instance);
+#if PANEL_REQUIRES_AXS_FRAME_SPRITE
+static const int16_t FRAME_W = 320, FRAME_H = 480;
+#else
+static const int16_t FRAME_W = LY_W, FRAME_H = LY_H;
+#endif
 
 // Dirty flag: start true so the very first flushFrame() pushes the cleared
 // sprite + splash. Redraw sites call markFrameDirty() to request another
@@ -133,12 +179,10 @@ static lgfx::LGFX_Sprite _frame_sprite(&_tft_instance);
 static bool g_frame_dirty = true;
 static unsigned long g_last_flush_ms = 0;
 static const unsigned long FRAME_KEEPALIVE_MS = 500;
-#else
-lgfx::Panel_AXS15231B_AGFX* g_axs_panel = nullptr;
 #endif
 
 void markFrameDirty() {
-#if PANEL_REQUIRES_AXS_FRAME_SPRITE
+#if PANEL_HAS_FRAME_SPRITE
   g_frame_dirty = true;
 #endif
 }
@@ -147,14 +191,20 @@ void flushFrame() {
 #if defined(BOARD_IS_WS_P4_7B)
   _tft_instance.display();  // write back only the modified framebuffer region
 #endif
-#if PANEL_REQUIRES_AXS_FRAME_SPRITE
-  if (!g_axs_panel || !_frame_sprite.getBuffer()) return;
+#if PANEL_HAS_FRAME_SPRITE
+  if (!_frame_sprite.getBuffer()) return;
   unsigned long now = millis();
   bool keepalive_due = (now - g_last_flush_ms) >= FRAME_KEEPALIVE_MS;
   if (!g_frame_dirty && !keepalive_due) return;
+#if PANEL_REQUIRES_AXS_FRAME_SPRITE
+  if (!g_axs_panel) return;
   g_axs_panel->pushRawPixels(
     static_cast<uint16_t*>(_frame_sprite.getBuffer()),
     320u * 480u);
+#elif PANEL_CO5300_FRAME_SPRITE
+  // A starved DMA heap leaves the frame dirty, so the next tick retries.
+  if (!_tft_instance.pushFrame(_frame_sprite.getBuffer())) return;
+#endif
   g_frame_dirty = false;
   g_last_flush_ms = now;
 #endif
@@ -307,12 +357,13 @@ static bool tickGaugeSmooth(const BambuState& s, bool snap) {
 static uint8_t lastAppliedBrightness = 0;
 
 void setBacklight(uint8_t level) {
-#if defined(BACKLIGHT_PIN) && BACKLIGHT_PIN >= 0
-  #if defined(BOARD_IS_WS_P4_7B)
-  analogWrite(BACKLIGHT_PIN, 255 - level);  // LCD-7B backlight is active low
-  #else
-  analogWrite(BACKLIGHT_PIN, level);
-  #endif
+#if PANEL_BRIGHTNESS_DCS
+  _tft_instance.setBrightness(level);   // AMOLED: DCS 0x51, no PWM pin
+#elif defined(BOARD_IS_WS_P4_7B)
+  analogWrite(BACKLIGHT_PIN, 255 - level);  // LCD-7B is active low
+#else
+  int8_t pin = activeBacklightPin();
+  if (pin >= 0) analogWrite(pin, level);
 #endif
   lastAppliedBrightness = level;
 }
@@ -538,10 +589,11 @@ void initDisplay() {
   tft.setRotation(0);
   tft.fillScreen(TFT_BLACK);
 #endif
-#if PANEL_REQUIRES_AXS_FRAME_SPRITE
+#if PANEL_HAS_FRAME_SPRITE
   // Panel MADCTL stays at 0 forever — RASET-skip + LSB-first byte-order
-  // invariants in pushRawPixels depend on native orientation. User-facing
-  // rotation is applied to the PSRAM sprite after tft_ptr is redirected.
+  // invariants in pushRawPixels depend on native orientation (and the CO5300
+  // pushFrame streams native rows). User-facing rotation is applied to the
+  // PSRAM sprite after tft_ptr is redirected.
   tft.setRotation(0);
 #else
   tft.setRotation(sanitizeRotation(dispSettings.rotation));
@@ -551,17 +603,19 @@ void initDisplay() {
   tft.fillScreen(CLR_BG);
   Serial.println("Display: fillScreen done");
 
-#if PANEL_REQUIRES_AXS_FRAME_SPRITE
-  // Allocate 320x480x16bpp PSRAM sprite (300 KB) and redirect tft_ptr so all
-  // subsequent draws (splash, UI, refreshes) render into the sprite buffer.
-  // Panel cannot address arbitrary Y in QSPI mode — instead we flush the
-  // whole sprite to the panel once per loop tick via flushFrame().
+#if PANEL_HAS_FRAME_SPRITE
+  // Allocate the native-size 16bpp PSRAM sprite (JC 320x480 = 300 KB, AMOLED
+  // 466x466 = 424 KB) and redirect tft_ptr so all subsequent draws (splash,
+  // UI, refreshes) render into the sprite buffer. The panel cannot take
+  // arbitrary draws — instead we flush the whole sprite to the panel once per
+  // loop tick via flushFrame().
   _frame_sprite.setPsram(true);
   _frame_sprite.setColorDepth(16);
-  if (_frame_sprite.createSprite(320, 480)) {
+  if (_frame_sprite.createSprite(FRAME_W, FRAME_H)) {
     _frame_sprite.setTextDatum(MC_DATUM);  // match the tft defaults used below
     tft_ptr = &_frame_sprite;
-    Serial.printf("Display: frame sprite 320x480 allocated in PSRAM, free=%u\n",
+    Serial.printf("Display: frame sprite %dx%d allocated in PSRAM, free=%u\n",
+                  FRAME_W, FRAME_H,
                   (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     tft.setRotation(sanitizeRotation(dispSettings.rotation));
     tft.fillScreen(CLR_BG);
@@ -579,12 +633,16 @@ void initDisplay() {
   Serial.println("Display: touch calibration set");
 #endif
 
-#if defined(BACKLIGHT_PIN) && BACKLIGHT_PIN >= 0
-  pinMode(BACKLIGHT_PIN, OUTPUT);
-#if defined(BOARD_IS_WS_P4_7B)
-  analogWriteFrequency(BACKLIGHT_PIN, 5000);
-#endif
+#if PANEL_BRIGHTNESS_DCS
   setBacklight(200);
+#else
+  if (activeBacklightPin() >= 0) {
+    pinMode(activeBacklightPin(), OUTPUT);
+#if defined(BOARD_IS_WS_P4_7B)
+    analogWriteFrequency(BACKLIGHT_PIN, 5000);
+#endif
+    setBacklight(200);
+  }
 #endif
 
   memset(&prevState, 0, sizeof(prevState));
@@ -656,6 +714,9 @@ void triggerDisplayTransition() {
   tft.fillScreen(dispSettings.bgColor);
   markFrameDirty();
   forceRedraw = true;
+#if HAS_TOUCH_ZONES
+  touchZonesClear();   // also called mid-frame (Cards -> classic), past the usual clear
+#endif
   // If the clock is on screen (e.g. a non-displayed printer hit its FINISH edge
   // while idle), the fillScreen above wiped it; reset its private cache so it
   // repaints whole instead of leaving a single stale digit on a blank screen.
@@ -683,9 +744,19 @@ static bool tryCard(bool (*draw)(PrinterSlot&, bool), PrinterSlot& p) {
   return false;
 }
 
+// Clock on demand (#213): lit like a live screen. Cleared when the clock goes.
+static bool clockFullBright = false;
+
 void setScreenState(ScreenState state) {
   if (state != SCREEN_CLOCK) manualClockStandby = false;
+  if (state != SCREEN_CLOCK) clockFullBright = false;
   currentScreen = state;
+}
+
+void setClockFullBright(bool on) {
+  if (clockFullBright == on) return;
+  clockFullBright = on;
+  if (currentScreen == SCREEN_CLOCK) setBacklight(getEffectiveBrightness());
 }
 
 ScreenState getScreenState() {
@@ -979,9 +1050,17 @@ static PrinterOffMode printerOffModeFor(uint8_t slot, const BambuState& s,
   return POM_NORMAL;
 }
 
+bool displayedPrinterOff() {
+  PrinterSlot& p = displayedPrinter();
+  return printerOffModeFor(rotState.displayIndex, p.state, p.config) != POM_NORMAL;
+}
+
 static void drawPrinterOffOverlay(PrinterSlot& p, uint8_t slot, PrinterOffMode mode,
                                   bool fullRedraw) {
   if (!fullRedraw) return;   // static, already on screen
+#if HAS_TOUCH_ZONES
+  touchZonesClear();         // the covered screen's tap targets
+#endif
   markFrameDirty();
   const int16_t cx = uiW() / 2;
   const int16_t cy = uiH() / 2;
@@ -1220,6 +1299,25 @@ void resetDryingRotation() {
   dryRotateMs = millis();
 }
 
+// A tap moved dryDisplayIdx (#203): repaint from the renderer on the next frame.
+static bool dryTapRepaint = false;
+
+// Unit rotation shared by both drying renderers.
+static void tickDryingRotation(uint8_t dryCount) {
+  bool dwellOver = dryCount > 1 && millis() - dryRotateMs >= dryRotateIntervalMs();
+  if (dwellOver) dryDisplayIdx = (dryDisplayIdx + 1) % dryCount;
+  if (dwellOver || dryTapRepaint) {
+    dryTapRepaint = false;
+    dryRotateMs = millis();
+    forceRedraw = true;
+    tft.fillScreen(CLR_BG);
+    markFrameDirty();
+    resetGaugeTextCache();
+  }
+  // Index is shared across printers and a unit can finish mid-rotation.
+  if (dryDisplayIdx >= dryCount) dryDisplayIdx = 0;
+}
+
 // Draw a string left-aligned, hard-truncating at character boundary if it
 // doesn't fit maxW. No ellipsis.
 // Assumes font and text color are already configured by the caller.
@@ -1288,6 +1386,16 @@ static uint8_t countDryingUnits(const AmsState& ams) {
 // a multi-AMS printer lasts long enough for every unit to come around.
 uint8_t dryingUnitCount(const AmsState& ams) { return countDryingUnits(ams); }
 
+bool dryingTapNextUnit() {
+  if (currentScreen != SCREEN_IDLE || !wasDrying) return false;
+  uint8_t dryCount = countDryingUnits(displayedPrinter().state.ams);
+  if (dryCount < 2) return false;
+  bool pastLast = dryDisplayIdx + 1 >= dryCount;
+  dryDisplayIdx = pastLast ? 0 : dryDisplayIdx + 1;
+  dryTapRepaint = true;
+  return !pastLast;
+}
+
 #if DISPLAY_IS_ROUND
 // Round (GC9A01) drying screen: rim ring = drying progress, centered text
 // stack (title, remaining time, AMS temp, humidity). The square layout's
@@ -1297,15 +1405,7 @@ static void drawIdleDryingRound(PrinterSlot& p) {
   const int16_t cx = SCREEN_W / 2;
 
   uint8_t dryCount = countDryingUnits(s.ams);
-  if (dryCount > 1 && millis() - dryRotateMs >= dryRotateIntervalMs()) {
-    dryDisplayIdx = (dryDisplayIdx + 1) % dryCount;
-    dryRotateMs = millis();
-    forceRedraw = true;
-    tft.fillScreen(CLR_BG);
-    markFrameDirty();
-    resetGaugeTextCache();
-  }
-  if (dryCount <= 1) dryDisplayIdx = 0;
+  tickDryingRotation(dryCount);
 
   int8_t ui = findDryingUnit(s.ams, dryDisplayIdx);
   if (ui < 0) return;
@@ -1434,15 +1534,7 @@ static void drawIdleDrying(PrinterSlot& p) {
 
   // Count drying units and handle rotation
   uint8_t dryCount = countDryingUnits(s.ams);
-  if (dryCount > 1 && millis() - dryRotateMs >= dryRotateIntervalMs()) {
-    dryDisplayIdx = (dryDisplayIdx + 1) % dryCount;
-    dryRotateMs = millis();
-    forceRedraw = true;
-    tft.fillScreen(CLR_BG);
-    markFrameDirty();
-    resetGaugeTextCache();
-  }
-  if (dryCount <= 1) dryDisplayIdx = 0;
+  tickDryingRotation(dryCount);
 
   int8_t ui = findDryingUnit(s.ams, dryDisplayIdx);
   if (ui < 0) return;  // no drying unit found (shouldn't happen)
@@ -1877,6 +1969,9 @@ static void drawIdle() {
       tft.fillScreen(dispSettings.bgColor);
       markFrameDirty();
       forceRedraw = true;
+#if HAS_TOUCH_ZONES
+      touchZonesClear();   // entered mid-frame: the Ready screen's tap targets are gone
+#endif
     }
     drawIdleDrying(p);
     return;
@@ -2487,6 +2582,9 @@ static void drawAmsStrip(const AmsState& ams,
   // extra rows so toggling between enhanced/default layouts doesn't leave
   // residue pixels below the new layout.
   tft.fillRect(0, zoneY, LY_W, zoneH + 7, CLR_BG);
+#if HAS_TOUCH_ZONES
+  touchZonesClearId(TZ_AMS_UNIT);
+#endif
   if (units == 0 || units > AMS_TRAY_UNITS) return;
 
   // A lone AMS unit doesn't need an "AMS A" caption - drop it and grow the
@@ -2541,6 +2639,11 @@ static void drawAmsStrip(const AmsState& ams,
 
   for (uint8_t u = 0; u < units; u++) {
     int16_t groupX = startX + u * (groupW + LY_AMS_GROUP_GAP);
+#if HAS_TOUCH_ZONES
+    // Whole strip height, widened by half the group gap on each side.
+    touchZoneSet(TZ_AMS_UNIT, u, groupX - LY_AMS_GROUP_GAP / 2, zoneY,
+                 groupW + LY_AMS_GROUP_GAP, zoneH + 7);
+#endif
 
     uint8_t tc = ams.units[u].trayCount;
     if (tc == 0) tc = AMS_TRAYS_PER_UNIT;
@@ -2575,7 +2678,8 @@ static void drawAmsStrip(const AmsState& ams,
 
     if (!singleAms) {
       char label[64];
-      formatAmsLetterLabel(label, sizeof(label), u);
+      if (!formatAmsSplitLabel(label, sizeof(label), ams, u))
+        formatAmsLetterLabel(label, sizeof(label), u);
       tft.setTextDatum(TC_DATUM);
       bool sm = dispSettings.smallLabels;
       setFont(tft, sm ? FONT_SMALL : FONT_BODY);
@@ -2744,6 +2848,9 @@ static void drawAmsZone(const BambuState& s, bool force) {
                    amsBot - LY_LAND_AMS_TOP, CLR_BG);
     }
 
+#if HAS_TOUCH_ZONES
+    if (units == 0 || units > AMS_TRAY_UNITS) touchZonesClearId(TZ_AMS_UNIT);
+#endif
     if (units == 0 || units > AMS_TRAY_UNITS) return;
 
     const int16_t totalH = amsBot - LY_LAND_AMS_TOP;
@@ -2774,6 +2881,14 @@ static void drawAmsZone(const BambuState& s, bool force) {
     int16_t totalUsed = actualGroupH * units + (units - 1) * groupGap;
     int16_t startY = LY_LAND_AMS_TOP + (totalH - totalUsed) / 2;
 
+#if HAS_TOUCH_ZONES
+    // Tap targets: the column split evenly per unit - bigger than the bars.
+    touchZonesClearId(TZ_AMS_UNIT);
+    for (uint8_t u = 0; u < units; u++)
+      touchZoneSet(TZ_AMS_UNIT, u, LY_LAND_AMS_X - 4, LY_LAND_AMS_TOP + u * totalH / units,
+                   LY_LAND_AMS_W + 8, totalH / units);
+#endif
+
     for (uint8_t u = 0; u < units; u++) {
       uint8_t tc = s.ams.units[u].trayCount;
       if (tc == 0) tc = AMS_TRAYS_PER_UNIT;
@@ -2793,7 +2908,8 @@ static void drawAmsZone(const BambuState& s, bool force) {
 
       // AMS label below bars
       char label[64];
-      formatAmsLetterLabel(label, sizeof(label), u);
+      if (!formatAmsSplitLabel(label, sizeof(label), s.ams, u))
+        formatAmsLetterLabel(label, sizeof(label), u);
       tft.setTextDatum(TC_DATUM);
       bool sm = dispSettings.smallLabels;
       setFont(tft, sm ? FONT_SMALL : FONT_BODY);
@@ -3175,7 +3291,8 @@ bool gaugeTileValueChanged(uint8_t gt, const BambuState& s, const BambuState& p)
       int idx = ui * AMS_TRAYS_PER_UNIT + tr;
       const AmsTray& ct = s.ams.trays[idx]; const AmsTray& pt = p.ams.trays[idx];
       if (ct.present != pt.present || ct.colorRgb565 != pt.colorRgb565 ||
-          ct.remain != pt.remain || (!isBars && strcmp(ct.type, pt.type) != 0)) return true;
+          ct.remain != pt.remain || ct.weightG != pt.weightG ||
+          (!isBars && strcmp(ct.type, pt.type) != 0)) return true;
     }
     return false;
   }
@@ -3313,7 +3430,7 @@ void drawGaugeTile(uint8_t gt, const BambuState& s, uint8_t slotIndex,
       break;
     case GAUGE_CHAMBER_FAN:
       drawFanGauge(tft, cx, cy, r, s.chamberFanPct, dispSettings.chamberFan.arc,
-                   gaugeLabelOr(gaugeLabels.chamberFan, (s.airductFuncs & (1u << 2)) ? "Exhaust" : "Chamber"), fr,
+                   gaugeLabelOr(gaugeLabels.chamberFan, chamberFanDefaultLabel(s)), fr,
                    &dispSettings.chamberFan, smooth ? smoothChamberFan : -1.0f);
       break;
     case GAUGE_EXHAUST_FAN:
@@ -3351,6 +3468,9 @@ void drawGaugeTile(uint8_t gt, const BambuState& s, uint8_t slotIndex,
       if (fr) tft.fillCircle(cx, cy, r + 2, CLR_BG);
       break;
     default: {
+#if HAS_TOUCH_ZONES
+      if (fr) touchZoneAmsGauge(gt, cx, cy, r);
+#endif
       char amsLbl[64];
       if (gt >= GAUGE_AMS_HUM_1 && gt <= GAUGE_AMS_HUM_4) {
         uint8_t ui = gt - GAUGE_AMS_HUM_1;
@@ -4611,7 +4731,7 @@ static void drawPrinting() {
                   int idx = ui * AMS_TRAYS_PER_UNIT + t;
                   const AmsTray &ct = s.ams.trays[idx], &pt = prevState.ams.trays[idx];
                   if (ct.present != pt.present || ct.colorRgb565 != pt.colorRgb565
-                      || ct.remain != pt.remain
+                      || ct.remain != pt.remain || ct.weightG != pt.weightG
                       || (!isBars && strcmp(ct.type, pt.type) != 0)) {
                     needDraw = true; break;
                   }
@@ -4669,13 +4789,9 @@ static void drawPrinting() {
                        &dispSettings.auxFanRight, smoothAuxRightFan);
           break;
         case GAUGE_CHAMBER_FAN:
-          // big_fan2_speed -> chamberFanPct mapping is shared across all models, but on
-          // airduct printers that report func=2 (H2C/X2D) the same legacy field actually
-          // carries the EXHAUST fan value, not a chamber fan. Relabel the gauge so the
-          // displayed name matches reality on those models. X1C/P/A and other non-airduct
-          // models keep the "Chamber" label that matches Bambu's own UI terminology.
+          // Label follows what feeds chamberFanPct - see chamberFanDefaultLabel().
           drawFanGauge(tft, cx, cy, gR, s.chamberFanPct, dispSettings.chamberFan.arc,
-                       gaugeLabelOr(gaugeLabels.chamberFan, (s.airductFuncs & (1u << 2)) ? "Exhaust" : "Chamber"), fr,
+                       gaugeLabelOr(gaugeLabels.chamberFan, chamberFanDefaultLabel(s)), fr,
                        &dispSettings.chamberFan, smoothChamberFan);
           break;
         case GAUGE_EXHAUST_FAN:
@@ -4716,6 +4832,9 @@ static void drawPrinting() {
           break;
         default: {
           // AMS humidity / temperature / filament gauges — index derived from enum value
+#if HAS_TOUCH_ZONES
+          if (fr) touchZoneAmsGauge(gt, cx, cy, gR);
+#endif
           char amsLbl[64];
           if (gt >= GAUGE_AMS_HUM_1 && gt <= GAUGE_AMS_HUM_4) {
             uint8_t ui = gt - GAUGE_AMS_HUM_1;
@@ -4790,7 +4909,8 @@ static void drawPrinting() {
         const AmsTray& pt = prevState.ams.trays[t];
         if (ct.present != pt.present
             || ct.colorRgb565 != pt.colorRgb565
-            || ct.remain != pt.remain) needDraw = true;
+            || ct.remain != pt.remain
+            || ct.weightG != pt.weightG) needDraw = true;
       }
     }
     bool enhanced = useEnhancedPortraitAms(s.ams);
@@ -5514,12 +5634,19 @@ void nightWake() {
 }
 
 uint8_t getEffectiveBrightness() {
+  // Someone asked for the sign-in PIN: readable even at night or from sleep.
+#if defined(BOARD_IS_WS_P4_7B)
+  const uint8_t normalBrightness = p4UiSettings.brightness;
+#else
+  const uint8_t normalBrightness = brightness;
+#endif
+  if (currentScreen == SCREEN_PORTAL_PIN || currentScreen == SCREEN_TOUCH_TEST) return normalBrightness;
   // A woken blackout uses the screensaver level, not full brightness - the user
   // set night to 0, so the peek stays as dim as the screensaver they tuned.
   if (isNightModeActive() && dpSettings.nightBrightness == 0 && nightWakeHeld()) {
     return dpSettings.screensaverBrightness;
   }
-  if (currentScreen == SCREEN_CLOCK) {
+  if (currentScreen == SCREEN_CLOCK && !clockFullBright) {
     // During night hours, use the dimmer of the two
     if (isNightModeActive()) {
       return min(dpSettings.screensaverBrightness, dpSettings.nightBrightness);
@@ -5529,11 +5656,7 @@ uint8_t getEffectiveBrightness() {
   if (isNightModeActive()) {
     return dpSettings.nightBrightness;
   }
-#if defined(BOARD_IS_WS_P4_7B)
-  return p4UiSettings.brightness;
-#else
-  return brightness;
-#endif
+  return normalBrightness;
 }
 
 void checkNightMode() {
@@ -5619,7 +5742,7 @@ static void drawPowerConfirm() {
 #elif defined(DISPLAY_480x480) || defined(DISPLAY_1024x600)
   const int16_t RR = 84, RT = 18;
   const int16_t YSH = 0;
-#elif defined(DISPLAY_ROUND_480)
+#elif defined(DISPLAY_ROUND_480) || defined(DISPLAY_ROUND_466)
   const int16_t RR = LY_SC(34), RT = LY_SC(8);   // 2x the round-240 dot
   const int16_t YSH = 0;
 #else
@@ -5627,7 +5750,7 @@ static void drawPowerConfirm() {
   const int16_t YSH = 0;
 #endif
   // LY_SC() is 1x everywhere except the 480 round profile, so these are the
-  // unchanged 240/320/480 offsets and only double on ws_lcd_28c.
+  // unchanged 240/320/480 offsets and only scale up on the round 480/466 boards.
   const int16_t titleY = cy - LY_SC(70) - YSH;
   const int16_t nameY  = cy - LY_SC(44) - YSH;
   const int16_t warnY  = cy - LY_SC(16) - YSH;
@@ -5780,14 +5903,14 @@ static uint8_t drawWrappedText(const char* text, int16_t x, int16_t y,
 
 // Official sentence for an entry, or the generic line when this board carries
 // no table for the domain and when Bambu ships the code blank.
-static const char* hmsEntryText(uint32_t attr, uint32_t code) {
+static const char* hmsEntryText(const char* serial, uint32_t attr, uint32_t code) {
   if (attr) {
-    const char* t = hmsLookupText(attr, code);
+    const char* t = hmsLookupText(serial, attr, code);
     return t ? t : HMS_FALLBACK_TEXT;
   }
   // print_error has its own fallback: it is exempt from the undescribed-code
   // rule, so unlike an HMS entry it can genuinely be a code nobody has text for.
-  const char* t = printErrorLookupText(code);
+  const char* t = printErrorLookupText(serial, code);
   return t ? t : PRINT_ERROR_FALLBACK_TEXT;
 }
 
@@ -5816,6 +5939,276 @@ static void hmsEntryLines(uint32_t attr, uint32_t code,
     *colorOut = CLR_RED;
   }
 }
+
+// Portal sign-in PIN. Static page: drawn once per entry (or when the PIN rolls).
+static void drawPortalPin() {
+  static char prevPin[8] = "";
+  char pin[7];
+  if (!portalAuthCopyScreenPin(pin)) return;                       // main.cpp closes the screen next loop
+  if (!forceRedraw && strcmp(pin, prevPin) == 0) return;
+  strlcpy(prevPin, pin, sizeof(prevPin));
+
+  const uint16_t bg = dispSettings.bgColor;
+  tft.fillScreen(bg);
+  markFrameDirty();
+  const int16_t W = uiW(), H = uiH(), cx = W / 2, cy = H / 2;
+
+  tft.setTextDatum(MC_DATUM);
+  setFont(tft, FONT_7SEG);
+  const int16_t pinH = (int16_t)tft.fontHeight();
+  setFont(tft, LY_F_BODY);
+  const int16_t bodyH = (int16_t)tft.fontHeight();
+  setFont(tft, LY_F_SMALL);
+  const int16_t smallH = (int16_t)tft.fontHeight();
+
+  setFont(tft, LY_F_BODY);
+  tft.setTextColor(CLR_TEXT, bg);
+  tft.drawString("Portal PIN", cx, cy - pinH / 2 - bodyH);
+
+  setFont(tft, FONT_7SEG);
+  tft.setTextColor(dispSettings.statusOkColor, bg);
+  tft.drawString(pin, cx, cy);
+
+  setFont(tft, LY_F_SMALL);
+  tft.setTextColor(CLR_TEXT_DIM, bg);
+  tft.drawString("Type it in the browser", cx, cy + pinH / 2 + smallH);
+  tft.drawString("Valid 2 min - tap to hide", cx, cy + pinH / 2 + smallH * 2 + 2);
+}
+
+#if HAS_TOUCH_ZONES
+// Touch orientation check: + targets in the corners and centre, a dot wherever
+// the finger is, and the last tap's screen / raw coordinates at the bottom.
+static void drawTouchTest() {
+  static int16_t prevX = -1, prevY = -1;
+  static int16_t prevTapX = -1, prevTapY = -1;
+  const int16_t W = uiW(), H = uiH(), cx = W / 2, cy = H / 2;
+  const uint16_t bg = TFT_BLACK;
+  setFont(tft, LY_F_SMALL);
+  const int16_t smallH = (int16_t)tft.fontHeight();
+
+  if (forceRedraw) {
+    tft.fillScreen(bg);
+    markFrameDirty();
+    const int16_t m = 12, a = 8;
+    const int16_t px[5] = {m, (int16_t)(W - 1 - m), m, (int16_t)(W - 1 - m), cx};
+    const int16_t py[5] = {m, m, (int16_t)(H - 1 - m), (int16_t)(H - 1 - m), cy};
+    for (int i = 0; i < 5; i++) {
+      tft.drawFastHLine(px[i] - a, py[i], 2 * a + 1, TFT_YELLOW);
+      tft.drawFastVLine(px[i], py[i] - a, 2 * a + 1, TFT_YELLOW);
+      touchZoneSet(TZ_TEST_TARGET, i, px[i] - 24, py[i] - 24, 48, 48);
+    }
+    tft.setTextDatum(MC_DATUM);
+    tft.setTextColor(TFT_WHITE, bg);
+    tft.drawString("Touch test", cx, cy - 3 * smallH);
+    tft.setTextColor(CLR_TEXT_DIM, bg);
+    tft.drawString("Tap the + marks", cx, cy - 2 * smallH);
+    tft.drawString("Hold still 2 s to exit", cx, cy + 2 * smallH);
+    prevX = prevY = prevTapX = prevTapY = -1;
+  }
+
+  int16_t rx, ry, x, y;
+  if (buttonTouchRaw(&rx, &ry)) {
+    touchRawToScreen(rx, ry, &x, &y);
+    if (x != prevX || y != prevY) {
+      tft.fillCircle(x, y, 3, TFT_CYAN);
+      markFrameDirty();
+      prevX = x; prevY = y;
+    }
+  }
+
+  TouchTestTap t;
+  if (touchTestTaps(&t, 1) && (t.x != prevTapX || t.y != prevTapY)) {
+    prevTapX = t.x; prevTapY = t.y;
+    tft.drawCircle(t.x, t.y, 6, TFT_GREEN);
+    if (t.zone == TZ_TEST_TARGET) {   // hit-zone check: the target turns green
+      const int16_t m = 12, a = 8;
+      const int16_t tx = (t.arg == 4) ? cx : (t.arg & 1) ? (int16_t)(W - 1 - m) : m;
+      const int16_t ty = (t.arg == 4) ? cy : (t.arg & 2) ? (int16_t)(H - 1 - m) : m;
+      tft.fillRect(tx - a, ty - 1, 2 * a + 1, 3, TFT_GREEN);
+      tft.fillRect(tx - 1, ty - a, 3, 2 * a + 1, TFT_GREEN);
+    }
+    char line[40];
+    snprintf(line, sizeof(line), "x%d y%d  raw %d,%d", t.x, t.y, t.rx, t.ry);
+    const int16_t ly = cy + 3 * smallH + 2;
+    tft.fillRect(0, ly - smallH / 2 - 1, W, smallH + 2, bg);
+    tft.setTextDatum(MC_DATUM);
+    tft.setTextColor(TFT_GREEN, bg);
+    tft.drawString(line, cx, ly);
+    markFrameDirty();
+  }
+}
+// The 320x480 boards have the row height for the 24 px face.
+#if defined(DISPLAY_320x480) && HAS_CARD_SKIN
+static const FontID  AMSD_F_MAIN = FONT_SMALL_2X, AMSD_F_SUB = LY_F_BODY;
+static const int16_t AMSD_SWATCH = 56;
+#else
+static const FontID  AMSD_F_MAIN = LY_F_BODY, AMSD_F_SUB = LY_F_SMALL;
+static const int16_t AMSD_SWATCH = 40;
+#endif
+
+// One AMS unit in full: header (name, temperature, humidity, drying) and a row
+// per tray (colour, full type, % left and grams). Each part repaints only when
+// its own data changes.
+static uint32_t amsMix(uint32_t h, uint32_t v) { return (h ^ v) * 16777619u; }
+
+static void drawAmsDetailRow(const AmsTray& t, bool active, const char* slot,
+                             int16_t y, int16_t h, int16_t W) {
+  const uint16_t bg = dispSettings.bgColor;
+  tft.fillRect(0, y, W, h, bg);
+  const int16_t pad = 8;
+  const int16_t sw = (h - 8 < AMSD_SWATCH) ? h - 8 : AMSD_SWATCH;  // swatch side
+  const int16_t sy = y + (h - sw) / 2;
+  if (t.present) {
+    tft.fillRoundRect(pad, sy, sw, sw, 4, t.colorRgb565);
+    tft.drawRoundRect(pad, sy, sw, sw, 4, CLR_TEXT_DIM);  // dark spools on a dark bg
+  } else {
+    tft.drawRoundRect(pad, sy, sw, sw, 4, CLR_TEXT_DIM);
+  }
+  if (active) {
+    tft.drawRoundRect(pad - 3, sy - 3, sw + 6, sw + 6, 6, CLR_TEXT);
+    tft.drawRoundRect(pad - 2, sy - 2, sw + 4, sw + 4, 5, CLR_TEXT);
+  }
+
+  // Amount on the right: % big, grams small underneath when the spool has a weight.
+  char pct[8], grams[12] = "";
+  if (!t.present)       strlcpy(pct, "", sizeof(pct));
+  else if (t.remain < 0) strlcpy(pct, "--", sizeof(pct));
+  else                  snprintf(pct, sizeof(pct), "%d%%", t.remain > 100 ? 100 : t.remain);
+  if (t.present && t.remain >= 0 && t.weightG > 0)
+    snprintf(grams, sizeof(grams), "%dg",
+             (int)(((int32_t)(t.remain > 100 ? 100 : t.remain) * t.weightG + 50) / 100));
+  const int16_t cy = y + h / 2;
+  setFont(tft, AMSD_F_MAIN);
+  const int16_t bodyH = (int16_t)tft.fontHeight();
+  int16_t amountW = tft.textWidth("100%");
+  tft.setTextColor(CLR_TEXT, bg);
+  tft.setTextDatum(grams[0] ? BR_DATUM : MR_DATUM);
+  tft.drawString(pct, W - pad, grams[0] ? cy + 1 : cy);
+  setFont(tft, AMSD_F_SUB);
+  if (tft.textWidth("1000g") > amountW) amountW = tft.textWidth("1000g");
+  if (grams[0]) {
+    tft.setTextDatum(TR_DATUM);
+    tft.setTextColor(CLR_TEXT_DIM, bg);
+    tft.drawString(grams, W - pad, cy + 2);
+  }
+
+  // Type, full name, between swatch and amount.
+  const int16_t tx = pad + sw + 10;
+  const int16_t tw = W - pad - amountW - 8 - tx;
+  char buf[24];
+  setFont(tft, AMSD_F_MAIN);
+  tft.setTextDatum(ML_DATUM);
+  tft.setTextColor(t.present ? CLR_TEXT : CLR_TEXT_DIM, bg);
+  const char* name = !t.present ? "Empty" : (t.type[0] ? t.type : "Unknown");
+  tft.drawString(ellipsizeToWidth(tft, name, tw, buf, sizeof(buf)), tx, cy - bodyH / 4);
+  // Slot code under the name (A1..D4), the way the printer names it.
+  char sub[24];
+  snprintf(sub, sizeof(sub), active ? "%s - In use" : "%s", slot);
+  setFont(tft, AMSD_F_SUB);
+  tft.setTextColor(CLR_TEXT_DIM, bg);
+  tft.setTextDatum(TL_DATUM);
+  tft.drawString(sub, tx, cy + bodyH / 4 + 1);
+}
+
+static void drawAmsDetail() {
+  static uint32_t prevHdr = 0;
+  static uint32_t prevRow[AMS_TRAYS_PER_UNIT] = {0};
+  static uint8_t  prevTc = 0;
+  const AmsState& a = displayedPrinter().state.ams;
+  const uint8_t ui = amsDetailUnitIndex();
+  if (ui >= a.trayUnitCount || ui >= AMS_TRAY_UNITS) return;   // main.cpp closes it next loop
+  const AmsUnit& u = a.units[ui];
+  uint8_t tc = u.trayCount ? u.trayCount : AMS_TRAYS_PER_UNIT;
+  if (tc > AMS_TRAYS_PER_UNIT) tc = AMS_TRAYS_PER_UNIT;
+
+  const int16_t W = uiW(), H = uiH();
+  const uint16_t bg = dispSettings.bgColor;
+  setFont(tft, AMSD_F_MAIN);
+  const int16_t bodyH = (int16_t)tft.fontHeight();
+  setFont(tft, AMSD_F_SUB);
+  const int16_t smallH = (int16_t)tft.fontHeight();
+  const bool drying = u.dryRemainMin > 0;
+  const int16_t hdrH = bodyH + 10 + (drying ? smallH + 4 : 0);
+  const int16_t footH = smallH + 6;
+  const bool full = forceRedraw || tc != prevTc;
+  if (full) {
+    tft.fillScreen(bg);
+    prevHdr = 0;
+    memset(prevRow, 0, sizeof(prevRow));
+    prevTc = tc;
+    setFont(tft, AMSD_F_SUB);
+    tft.setTextDatum(BC_DATUM);
+    tft.setTextColor(CLR_TEXT_DIM, bg);
+    tft.drawString("Tap to close", W / 2, H - 2);
+    markFrameDirty();
+  }
+
+  // Header
+  uint32_t hh = amsMix(amsMix(amsMix(2166136261u, (uint32_t)(int)(u.temp * 10)),
+                              (u.humidityRaw << 8) | u.humidity), u.dryRemainMin);
+  hh = amsMix(hh, (uint32_t)drying << 16 | ui);
+  if (full || hh != prevHdr) {
+    prevHdr = hh;
+    tft.fillRect(0, 0, W, hdrH, bg);
+    char label[64];
+    if (!formatAmsSplitLabel(label, sizeof(label), a, ui))
+      formatAmsLetterLabel(label, sizeof(label), ui);
+    const int16_t y = 5 + bodyH / 2;
+    setFont(tft, AMSD_F_MAIN);
+    tft.setTextDatum(ML_DATUM);
+    tft.setTextColor(CLR_TEXT, bg);
+    tft.drawString(label, 8, y);
+
+    char hum[12], tmp[10];
+    if (u.humidityRaw > 0) snprintf(hum, sizeof(hum), "RH %u%%", u.humidityRaw);
+    else                   snprintf(hum, sizeof(hum), "RH -");
+    snprintf(tmp, sizeof(tmp), "%d", (int)(u.temp + (u.temp >= 0 ? 0.5f : -0.5f)));
+    tft.setTextDatum(MR_DATUM);
+    tft.setTextColor(amsHumidityColor(u.humidityRaw, u.humidity, true), bg);
+    int16_t x = W - 8;
+    tft.drawString(hum, x, y);
+    x -= tft.textWidth(hum) + 14;
+    // Temperature with a drawn degree mark, as drawCelsiusUnit() does.
+    tft.setTextColor(CLR_TEXT, bg);
+    tft.drawString("C", x, y);
+    x -= tft.textWidth("C") + 2;
+    tft.drawCircle(x - 2, y - bodyH / 4, 2, CLR_TEXT);
+    x -= 6;
+    tft.drawString(tmp, x, y);
+
+    if (drying) {
+      char dry[32];
+      snprintf(dry, sizeof(dry), "Drying - %uh %02um left", u.dryRemainMin / 60, u.dryRemainMin % 60);
+      setFont(tft, AMSD_F_SUB);
+      tft.setTextDatum(ML_DATUM);
+      tft.setTextColor(CLR_ORANGE, bg);
+      tft.drawString(dry, 8, bodyH + 10 + smallH / 2);
+    }
+    tft.drawFastHLine(8, hdrH - 1, W - 16, CLR_TEXT_DIM);
+    markFrameDirty();
+  }
+
+  // Tray rows share what is left between header and footer.
+  const int16_t areaY = hdrH + 2, areaH = H - footH - areaY;
+  const int16_t rowH = areaH / tc;
+  for (uint8_t t = 0; t < tc; t++) {
+    const uint8_t idx = ui * AMS_TRAYS_PER_UNIT + t;
+    const AmsTray& tr = a.trays[idx];
+    const bool active = (idx == a.activeTray);
+    uint32_t rh = amsMix(amsMix(amsMix(amsMix(2166136261u, tr.present), tr.colorRgb565),
+                                (uint8_t)tr.remain), tr.weightG);
+    rh = amsMix(amsMix(rh, active), hdrH);
+    for (const char* c = tr.type; *c; c++) rh = amsMix(rh, (uint8_t)*c);
+    if (!full && rh == prevRow[t]) continue;
+    prevRow[t] = rh;
+    char slot[8];
+    if (amsUnitIsSplit(a, ui)) snprintf(slot, sizeof(slot), "%u", (unsigned)(u.trayBase + t + 1));
+    else                       snprintf(slot, sizeof(slot), "%c%u", 'A' + ui, (unsigned)(t + 1));
+    drawAmsDetailRow(tr, active, slot, areaY + t * rowH, rowH, W);
+    markFrameDirty();
+  }
+}
+#endif
 
 static void drawHmsScreen() {
   PrinterSlot& p = displayedPrinter();
@@ -5873,7 +6266,7 @@ static void drawHmsScreen() {
     // the sentence, so nothing below it moves.
     tft.setTextColor(CLR_TEXT_DIM, bg);
     tft.drawString(codeStr, cx, hdrY + smallH + 1);
-    drawWrappedText(hmsEntryText(attr, code), cx,
+    drawWrappedText(hmsEntryText(p.config.serial, attr, code), cx,
                     topY + bodyH + LY_SC(6) + smallH * 2,
                     maxW, smallH + LY_SC(2), 3, CLR_TEXT, bg, /*centered=*/true);
     if (total > 1) {
@@ -5964,7 +6357,7 @@ static void drawHmsScreen() {
     // above guarantees at least one line fits, so this is never zero.
     int16_t roomLines = (wrapFloor - y) / (smallH + 2);
     if (roomLines > 4) roomLines = 4;
-    const uint8_t lines = drawWrappedText(hmsEntryText(attr, code), margin + 8, y,
+    const uint8_t lines = drawWrappedText(hmsEntryText(p.config.serial, attr, code), margin + 8, y,
                                           maxW - 10, smallH + 2, (uint8_t)roomLines,
                                           CLR_TEXT, bg, /*centered=*/false);
     y += lines * (smallH + 2) + 4;
@@ -6004,7 +6397,7 @@ static bool glowScreenEligible() {
 void updateDisplay() {
   // Night blackout (nightBrightness == 0): paint the panel black once and stop
   // rendering for the rest of the window. Backlight 0 alone is not enough -
-  // boards with BACKLIGHT_PIN < 0 (7-pin round GC9A01) have no dimming at all,
+  // boards with no backlight pin (7-pin round GC9A01) have no dimming at all,
   // so blanking the framebuffer is what actually makes them dark. SCREEN_OFF is
   // excluded because it is already a blackout and owns its own backlight.
   {
@@ -6013,7 +6406,9 @@ void updateDisplay() {
     // renderer to report the frame drawn, so blanking it mid-handshake would
     // stall the modal until morning.
     bool blackout = (currentScreen != SCREEN_OFF) &&
-                    (currentScreen != SCREEN_POWER_CONFIRM) && isNightBlackout();
+                    (currentScreen != SCREEN_POWER_CONFIRM) &&
+                    (currentScreen != SCREEN_PORTAL_PIN) &&
+                    (currentScreen != SCREEN_TOUCH_TEST) && isNightBlackout();
     if (blackout != prevBlackout) {
       prevBlackout = blackout;
       setBacklight(getEffectiveBrightness());
@@ -6197,6 +6592,9 @@ void updateDisplay() {
 
   if (!cardSkinActive() && currentScreen != SCREEN_AMS) cardRelease();
   cardShownNow = false;
+#if HAS_TOUCH_ZONES
+  if (forceRedraw) touchZonesClear();     // renderers re-register on this pass
+#endif
   switch (currentScreen) {
     case SCREEN_SPLASH:
       // Splash shown in initDisplay(), auto-advance handled by main.cpp
@@ -6261,6 +6659,22 @@ void updateDisplay() {
     case SCREEN_AMS:
 #if defined(BOARD_IS_WS_P4_7B)
       drawAmsOverview(displayedPrinter(), forceRedraw);
+#endif
+      break;
+
+    case SCREEN_PORTAL_PIN:
+      drawPortalPin();
+      break;
+
+    case SCREEN_TOUCH_TEST:
+#if HAS_TOUCH_ZONES
+      drawTouchTest();
+#endif
+      break;
+
+    case SCREEN_AMS_DETAIL:
+#if HAS_TOUCH_ZONES
+      drawAmsDetail();
 #endif
       break;
 

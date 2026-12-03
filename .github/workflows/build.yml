@@ -1,0 +1,93 @@
+name: P4 build
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/images/**'
+      - 'img/**'
+      - 'tools/companion/**'
+      - 'tools/*.exe'
+  pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'docs/images/**'
+      - 'img/**'
+      - 'tools/companion/**'
+      - 'tools/*.exe'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PIO_VERSION: '6.2.0'
+
+jobs:
+  checks:
+    name: Checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Portal script syntax
+        run: node --check web/app.js
+
+      - name: Error tables match the portal mirror
+        run: python -c "import sys; sys.path.insert(0, 'tools'); import release; release.check_error_tables()"
+
+  build:
+    name: ${{ matrix.env }}
+    needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        env: [ws_p4_lcd_7b_rev1_camera, ws_p4_lcd_7b_camera]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache PlatformIO packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio/packages
+            ~/.platformio/platforms
+            ~/.platformio/.cache
+          key: pio-${{ runner.os }}-${{ env.PIO_VERSION }}-${{ hashFiles('platformio.ini', 'boards/*.ini') }}
+          restore-keys: |
+            pio-${{ runner.os }}-${{ env.PIO_VERSION }}-
+
+      - name: Install PlatformIO
+        run: pip install "platformio==${PIO_VERSION}"
+
+      - name: Build
+        run: pio run -e "${{ matrix.env }}"
+
+      - name: Image fits its app partition
+        run: python tools/ci_slot_check.py "${{ matrix.env }}"
+
+      - name: P4 host regressions
+        if: matrix.env == 'ws_p4_lcd_7b_rev1_camera'
+        run: |
+          mkdir -p .cache
+          python -m unittest discover -s tests -v

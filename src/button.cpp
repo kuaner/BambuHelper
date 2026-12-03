@@ -2,8 +2,7 @@
 #include "settings.h"
 #include "buzzer.h"
 #include "button_touch_backend.h"
-#if defined(BOARD_IS_WS_P4_7B)
-#endif
+#include "config.h"
 
 // Touch-driver specifics live in button_touch_<driver>.cpp behind the
 // button_touch_backend.h interface (mirrors the buzzer backends). This file owns
@@ -14,6 +13,27 @@ static bool stableState = false;
 static unsigned long lastChangeMs = 0;
 static unsigned long pressStartMs = 0;
 static const unsigned long DEBOUNCE_MS = 50;
+
+// Touchscreen coordinates (raw controller frame). `live` follows the finger;
+// `press` is latched on the debounced press edge = where the tap landed.
+// Compiled out where nothing reads them (HAS_TOUCH_ZONES).
+#if HAS_TOUCH_ZONES
+static bool    liveHasXY = false, pressHasXY = false;
+static int16_t liveX = 0, liveY = 0, pressX = 0, pressY = 0;
+static inline void noteLive(const TouchPoll& tp) {
+  if (tp.hasXY) { liveX = tp.x; liveY = tp.y; liveHasXY = true; }
+  else if (!tp.isDown) liveHasXY = false;
+}
+static inline void latchPress() { pressHasXY = liveHasXY; pressX = liveX; pressY = liveY; }
+// Edge-managed backends can report the press before its first position.
+static inline void latchLatePress(const TouchPoll& tp) {
+  if (stableState && !pressHasXY && tp.hasXY && tp.ev == TouchEvent::None) latchPress();
+}
+#else
+static inline void noteLive(const TouchPoll&) {}
+static inline void latchPress() {}
+static inline void latchLatePress(const TouchPoll&) {}
+#endif
 
 void sanitizeButtonPin() {
   // Only the GPIO-backed button types use buttonPin. Touchscreen talks over
@@ -32,13 +52,17 @@ void sanitizeButtonPin() {
   // line, or one of the chip's flash / USB pins - see isDiyReservedPin().
   if (isDiyReservedPin(buttonPin)) { clash("a reserved DIY pin"); return; }
 #endif
-#if defined(BACKLIGHT_PIN) && BACKLIGHT_PIN >= 0
-  if (buttonPin == BACKLIGHT_PIN) { clash("backlight"); return; }
-#endif
+  if (activeBacklightPin() >= 0 && buttonPin == activeBacklightPin()) { clash("backlight"); return; }
 #if defined(USE_AXS_TOUCH)
   if (buttonPin == AXS_TOUCH_SDA) { clash("AXS touch SDA"); return; }
   if (buttonPin == AXS_TOUCH_SCL) { clash("AXS touch SCL"); return; }
   if (buttonPin == AXS_TOUCH_INT) { clash("AXS touch INT"); return; }
+#endif
+#if defined(USE_ST77922_TOUCH)
+  if (buttonPin == ST77922_TOUCH_SDA) { clash("ST77922 touch SDA"); return; }
+  if (buttonPin == ST77922_TOUCH_SCL) { clash("ST77922 touch SCL"); return; }
+  if (buttonPin == ST77922_TOUCH_INT) { clash("ST77922 touch INT"); return; }
+  if (buttonPin == ST77922_TOUCH_RST) { clash("ST77922 touch RST"); return; }
 #endif
 #if defined(USE_FT6336)
   if (buttonPin == FT6336_SDA) { clash("FT6336 touch SDA"); return; }
@@ -62,6 +86,15 @@ void sanitizeButtonPin() {
   if (buttonPin == 2) { clash("WS350 display MISO"); return; }
   if (buttonPin == 3) { clash("WS350 display DC");   return; }
   if (buttonPin == 5) { clash("WS350 display SCLK"); return; }
+#endif
+#if defined(BOARD_IS_FNK0104S)
+  // Display SPI + touch INT/RST (backlight 45 and touch I2C 15/16 are covered above).
+  if (buttonPin == 10 || buttonPin == 11 || buttonPin == 12 ||
+      buttonPin == 46) { clash("FNK0104S display SPI"); return; }
+  if (buttonPin == 17 || buttonPin == 18) { clash("FNK0104S touch INT/RST"); return; }
+  if (buttonPin == 1 || (buttonPin >= 4 && buttonPin <= 8)) { clash("FNK0104S ES8311 audio"); return; }
+  if ((buttonPin >= 38 && buttonPin <= 41) || buttonPin == 47 ||
+      buttonPin == 48) { clash("FNK0104S microSD"); return; }
 #endif
 #if defined(BOARD_IS_SC05X)
   // ST7789 8-bit 8080 parallel bus + control - driving any as a button GPIO
@@ -173,6 +206,26 @@ void sanitizeButtonPin() {
 #if defined(BOARD_IS_WS_P4_7B)
   if (isP4SevenBReservedPin(buttonPin)) { clash("LCD-7B reserved peripheral"); return; }
 #endif
+#if defined(USE_CST92XX)
+  if (buttonPin == CST92XX_SDA) { clash("CST92xx touch SDA"); return; }
+  if (buttonPin == CST92XX_SCL) { clash("CST92xx touch SCL"); return; }
+  if (buttonPin == CST92XX_INT) { clash("CST92xx touch INT"); return; }
+  if (buttonPin == CST92XX_RST) { clash("CST92xx touch RST"); return; }
+#endif
+#if defined(BOARD_IS_AMOLED175)
+  {
+    // QSPI display, I2S audio, microSD, USB and flash/PSRAM. The header's
+    // free pins are 16/17/18 (+ UART 43/44).
+    const uint8_t p = buttonPin;
+    const bool reserved =
+      (p >= 4 && p <= 7) || p == 12 || p == 38 || p == 39 ||  // QSPI display
+      (p >= 1 && p <= 3) ||                                   // microSD
+      (p >= 8 && p <= 10) || p == 42 || p == 45 || p == 46 || // ES8311/ES7210 I2S + PA
+      (p == 19 || p == 20) ||                                 // USB CDC
+      (p >= 26 && p <= 37);                                   // flash/PSRAM
+    if (reserved) { clash("AMOLED175 onboard peripheral"); return; }
+  }
+#endif
 #if defined(BOARD_IS_WS28C)
   {
     // ST7701 RGB bus + the octal-PSRAM/USB pins. LCD reset, LCD CS, touch
@@ -228,6 +281,8 @@ bool wasButtonPressed() {
     // A failed bus/read must NOT disturb debounce or hold state - it is not a
     // release (a genuinely held finger whose poll failed mid-hold stays held).
     if (tp.ev == TouchEvent::Unavailable) return false;
+    noteLive(tp);
+    latchLatePress(tp);
     // Edge-managed backends (AXS) resolve press/release from ISR activity
     // themselves; map the edge straight to hold state, bypassing the 50 ms
     // debounce. Level backends only ever report None, so they fall through
@@ -235,6 +290,7 @@ bool wasButtonPressed() {
     if (tp.ev == TouchEvent::Pressed) {
       stableState = true;
       pressStartMs = millis();
+      latchPress();
       return true;
     }
     if (tp.ev == TouchEvent::Released) {
@@ -266,6 +322,7 @@ bool wasButtonPressed() {
   if (raw && !stableState) {
     result = true;
     pressStartMs = millis();
+    if (buttonType == BTN_TOUCHSCREEN) latchPress();
   } else if (!raw && stableState) {
     pressStartMs = 0;
   }
@@ -282,3 +339,24 @@ uint32_t buttonHoldDurationMs() {
   if (!stableState || pressStartMs == 0) return 0;
   return (uint32_t)(millis() - pressStartMs);
 }
+
+#if HAS_TOUCH_ZONES
+bool buttonPressRaw(int16_t* x, int16_t* y) {
+  if (buttonType != BTN_TOUCHSCREEN || !pressHasXY) return false;
+  *x = pressX; *y = pressY;
+  return true;
+}
+
+bool buttonStrokeRaw(int16_t* px, int16_t* py, int16_t* lx, int16_t* ly) {
+  // live* keeps the last point after the finger lifts, so this works on release.
+  if (buttonType != BTN_TOUCHSCREEN || !pressHasXY) return false;
+  *px = pressX; *py = pressY; *lx = liveX; *ly = liveY;
+  return true;
+}
+
+bool buttonTouchRaw(int16_t* x, int16_t* y) {
+  if (buttonType != BTN_TOUCHSCREEN || !liveHasXY || !stableState) return false;
+  *x = liveX; *y = liveY;
+  return true;
+}
+#endif  // HAS_TOUCH_ZONES

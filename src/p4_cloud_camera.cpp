@@ -13,6 +13,7 @@
 #include "cloud_tls.h"
 #include "bambu_cloud.h"
 #include "cloud_job_name.h"
+#include "config.h"
 #include "p4_json_allocator.h"
 
 namespace {
@@ -22,9 +23,7 @@ void readJobName(HTTPClient& http,const P4CameraAccount& account,P4CameraResult&
   if(!account.taskId||!account.taskId[0]||!strcmp(account.taskId,"0"))return;
   if(account.progress)account.progress("job_metadata");
   http.setReuse(false);http.addHeader("Authorization",String("Bearer ")+account.token);
-  http.addHeader("User-Agent","bambu_network_agent/02.08.02.60");
-  http.addHeader("X-BBL-Client-Name","BambuStudio");http.addHeader("X-BBL-Client-Type","slicer");
-  http.addHeader("X-BBL-Client-Version","02.08.02.61");
+  http.setUserAgent(CLOUD_USER_AGENT);
   const char* keys[]={"Transfer-Encoding"};http.collectHeaders(keys,1);
   result.metadataHttpStatus=http.GET();
   const int length=http.getSize();

@@ -23,7 +23,7 @@ void drawGaugeLabel(lgfx::LovyanGFX& gfx, int16_t cx, int16_t cy, int16_t radius
 // Raw -D test, not DISPLAY_IS_ROUND: this header does not include config.h,
 // and display_gauges.cpp includes it before its own config.h - the capability
 // would evaluate to 0 and silently undeclare everything below.
-#if defined(DISPLAY_ROUND_240) || defined(DISPLAY_ROUND_480)
+#if defined(DISPLAY_ROUND_240) || defined(DISPLAY_ROUND_480) || defined(DISPLAY_ROUND_466)
 // Full-circle rim progress ring (round displays). Fill runs clockwise from
 // 12 o'clock; incremental redraw unless forceRedraw / regression / color change.
 // cacheSlot (0-2) selects an independent incremental-draw cache so the Rings
@@ -141,5 +141,14 @@ const char* getFilamentTypeLabel(const char* fullType);
 void drawAmsFilamentAllGauge(lgfx::LovyanGFX& gfx, int16_t cx, int16_t cy, int16_t radius,
                              int16_t thickness, const struct AmsState& ams,
                              uint8_t unitIndex, bool forceRedraw);
+
+// Filament left on a tray: grams when "grams" is on and the spool reports a
+// weight, else -1 (show remain%).
+int16_t amsTrayGrams(int8_t remain, uint16_t weightG);
+// "810g" / "81%" ("81" without pctSign); "--" when remain is unknown.
+// grams <= 0 falls back to remain, so zeroed structs never print "0g".
+void formatFilamentLeft(char* buf, size_t n, int8_t remain, int16_t grams, bool pctSign = true);
+// Widest value formatFilamentLeft can produce under the current setting.
+const char* filamentLeftWidest(bool pctSign = true);
 
 #endif // DISPLAY_GAUGES_H

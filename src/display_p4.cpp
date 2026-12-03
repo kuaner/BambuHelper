@@ -29,7 +29,8 @@ const Model models[] = {
   MODEL("20P", "X2D", x2d, true, true), MODEL("030", "A1 mini", a1mini, false, false),
   MODEL("039", "A1", a1, false, false), MODEL("26A", "A2L", a1, false, false),
   MODEL("094", "H2D", h2d, true, true), MODEL("239", "H2D Pro", h2dpro, true, true),
-  MODEL("31B", "H2C", h2c, true, true), MODEL("093", "H2S", h2s, true, true)
+  MODEL("31B", "H2C", h2c, true, true), MODEL("093", "H2S", h2s, true, true),
+  {"32X", "H3C", nullptr, 0, true, true}, {"331", "P3C", nullptr, 0, true, true}
 };
 const Model unknown = {"", "Bambu Lab", nullptr, 0, false, false};
 const Model& modelFor(const PrinterConfig& config) {
@@ -363,7 +364,8 @@ void job(Canvas& cv, const PrinterSlot& p, time_t now, bool networkOnline, uint3
   if (s.totalLayers) { snprintf(b, sizeof(b), "/ %u 层", s.totalLayers); cv.text(b,850,234,152,MUTED,FONT_P4_CN_SMALL,1,BG,true); }
   drawP4Progress(cv.g,CONTENT,PROGRESS_Y,RIGHT-CONTENT,
                  known(s,P4_PROGRESS)?s.progress:0,progressPhase,accent(s));
-  const bool chamber = modelFor(p.config).chamber || known(s,P4_CHAMBER);
+  const Model& model = modelFor(p.config);
+  const bool chamber = model.chamber || (&model == &unknown && known(s, P4_CHAMBER));
   const int count = (s.dualNozzle ? 3 : 2) + (chamber ? 1 : 0), step = (RIGHT-CONTENT)/count;
   if (s.dualNozzle) {
     const unsigned active = s.activeNozzle > 1 ? 0 : s.activeNozzle;
@@ -400,9 +402,12 @@ void spool(Canvas& cv, const AmsTray* t, bool active, const char* label, int x, 
   cv.text(label,x+52,y+1,48,active?GREEN:MUTED,FONT_SMALL_2X,.95f);
   cv.text(loaded && t->type[0] ? t->type : t ? "空料槽" : "未上报",x+96,y+1,width-188,FG,FONT_SMALL_2X,.85f);
   char amount[16] = "—";
-  if (loaded && t->remain >= 0) snprintf(amount,sizeof(amount),"%d%%",t->remain);
+  if (loaded && t->remain >= 0) {
+    const int grams = dispSettings.amsGrams ? filamentGramsLeft(t->remain, t->weightG) : -1;
+    if (grams >= 0) snprintf(amount, sizeof(amount), "%dg", grams);
+    else snprintf(amount, sizeof(amount), "%d%%", t->remain);
+  }
   cv.text(amount,x+width-78,y+1,78,active?GREEN:FG,FONT_BODY_2X,.95f);
-  // No nominal 1 kg assumption: the protocol here contains percentage only.
   cv.text(active?"正在使用":loaded?"已装载":t?"未装载":"数据不可用",x+52,y+40,width-136,active?GREEN:MUTED,FONT_SMALL_2X,.8f);
   cv.text("余量",x+width-70,y+41,68,MUTED,FONT_SMALL_2X,.75f);
 }
@@ -418,11 +423,18 @@ void ams(Canvas& cv, const BambuState& s, uint8_t page, int x, int top, int widt
   char title[48], env[96]="", counter[24];
   if (u) {
     if (u->id >= 128) snprintf(title,sizeof(title),"AMS HT %u",u->id-127);
-    else snprintf(title,sizeof(title),"AMS %c",'A'+u->id);
+    else if (amsUnitIsSplit(a, index)) {
+      const unsigned first = u->trayBase + 1;
+      const unsigned last = u->trayBase + (u->trayCount ? u->trayCount : AMS_TRAYS_PER_UNIT);
+      if (last == first) snprintf(title, sizeof(title), "AMS %u · %u", u->id, first);
+      else snprintf(title, sizeof(title), "AMS %u · %u-%u", u->id, first, last);
+    } else if (u->id < 26) snprintf(title,sizeof(title),"AMS %c",'A'+u->id);
+    else snprintf(title,sizeof(title),"AMS %u",u->id);
     char rh[20]; formatAmsHumidity(rh,sizeof(rh),*u);
-    if (u->temp > 0) snprintf(env,sizeof(env),"%s RH · %.0f°",rh,u->temp);
+    if (u->tempKnown || u->temp != 0) snprintf(env,sizeof(env),"%s RH · %.0f°",rh,u->temp);
     else snprintf(env,sizeof(env),"%s RH",rh);
-    if (u->dryRemainMin) { size_t len=strlen(env); snprintf(env+len,sizeof(env)-len," · 烘干 %u分",u->dryRemainMin); }
+    const auto model = amsModelForUnitId(a, u->id);
+    if (u->dryRemainMin && (model == AMS_MODEL_NONE || amsModelCanDry(model))) { size_t len=strlen(env); snprintf(env+len,sizeof(env)-len," · 烘干 %u分",u->dryRemainMin); }
   } else snprintf(title,sizeof(title),"外挂料架");
   // Inter's home title starts 6px below its drawing origin. Lifting the
   // title slightly balances its visible gaps to the temperature and trays.
@@ -433,15 +445,16 @@ void ams(Canvas& cv, const BambuState& s, uint8_t page, int x, int top, int widt
   cv.text(counter,x+width-122,titleY,122,pages>1?GREEN:MUTED,FONT_SMALL_2X,.85f);
   const int rowHeight=detail?122:78, colWidth=width/2;
   const int spoolTop = detail ? top + 39 : top + 40;
-  unsigned count=u?(u->id>=128?1:4):1;
+  const unsigned count = !u || u->id >= 128 ? 1 :
+      amsUnitIsSplit(a,index) && u->trayCount ? std::min<unsigned>(u->trayCount, AMS_TRAYS_PER_UNIT) : 4;
   for (unsigned j=0;j<count;++j) {
     const AmsTray* t=nullptr; AmsTray external={}; bool active=false; char label[12];
     if (u) {
-      if (u->id >= 128) snprintf(label,sizeof(label),"%u",j+1);
+      if (u->id >= 26 || amsUnitIsSplit(a,index)) snprintf(label,sizeof(label),"%u",u->trayBase+j+1);
       else snprintf(label,sizeof(label),"%c%u",'A'+u->id,j+1);
       if (index < a.trayUnitCount && index < AMS_TRAY_UNITS) {
         t=&a.trays[index*4+j]; active=a.activeTray==index*4+j;
-      } else if (a.activeTray==AMS_TRAY_OVERFLOW && a.ovUnitId==u->id && a.ovTrayId==j) { t=&a.ovTray; active=true; }
+      } else if (a.activeTray==AMS_TRAY_OVERFLOW && a.ovUnitId==u->id && a.ovTrayId==u->trayBase+j) { t=&a.ovTray; active=true; }
     } else {
       snprintf(label,sizeof(label),"EXT"); external.present=a.vtPresent;
       external.remain=-1; external.colorRgb565=a.vtColorRgb565;
@@ -544,8 +557,8 @@ void details(Canvas& cv,const PrinterSlot& p,const P4DashboardView& v,time_t now
       const unsigned offset=std::min<unsigned>(v.alertOffset,count-1);
       for(unsigned i=offset;i<std::min<unsigned>(count,offset+2);++i) {
         const int y=166+(i-offset)*175; const char* description=nullptr;
-        if(visible[i]<0) { printErrorFormatCode(s.printError,b,sizeof(b)); description=printErrorLookupText(s.printError); }
-        else { const auto& e=s.hms[visible[i]]; hmsFormatCode(e.attr,e.code,b,sizeof(b)); description=hmsLookupText(e.attr,e.code); }
+        if(visible[i]<0) { printErrorFormatCode(s.printError,b,sizeof(b)); description=printErrorLookupText(p.config.serial,s.printError); }
+        else { const auto& e=s.hms[visible[i]]; hmsFormatCode(e.attr,e.code,b,sizeof(b)); description=hmsLookupText(p.config.serial,e.attr,e.code); }
         cv.text(b,48,y,920,ORANGE,FONT_BODY_2X);
         if(!description) description="查看网页中的完整提醒说明";
         // Wrap without breaking UTF-8; English catalogue text uses measured words.
@@ -581,7 +594,8 @@ void followP4ActiveAms(P4DashboardView& v,const AmsState& a){
   for(uint8_t i=0;i<a.unitCount&&i<AMS_MAX_UNITS;++i){
     if(!a.units[i].present)continue;
     if((a.activeTray<AMS_MAX_TRAYS&&a.activeTray/4==i)||
-       (a.activeTray==AMS_TRAY_OVERFLOW&&a.ovUnitId==a.units[i].id)){v.amsPage=page;return;}
+       (a.activeTray==AMS_TRAY_OVERFLOW&&a.ovUnitId==a.units[i].id &&
+        a.ovTrayId / AMS_TRAYS_PER_UNIT == a.units[i].trayBase / AMS_TRAYS_PER_UNIT)){v.amsPage=page;return;}
     ++page;
   }
   if(a.activeTray==254&&a.vtPresent)v.amsPage=page;
@@ -621,8 +635,10 @@ P4Action p4DashboardGesture(P4DashboardView& v,const BambuState& s,p4ui::Gesture
   else if(imageContains(p)) {
     v.showCamera=!v.showCamera; v.cameraChosen=true;
   }
-  else if(p.x>=CONTENT&&p.y>=AMS_Y) {
-    if(p.y<AMS_Y+40&&p.x>870&&pages){v.amsPage=(v.amsPage+pages+(p.x<936?-1:1))%pages;v.amsManual=true;}
+  else if(homeAmsContains(p) && pages) {
+    if (p.y < AMS_Y+40 && p.x > 870) v.amsPage=(v.amsPage+pages+(p.x<936?-1:1))%pages;
+    else v.page=1;
+    v.amsManual=true;
   }
   return P4Action::None;
 }

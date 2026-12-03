@@ -59,6 +59,26 @@ static String ledHexColor(uint32_t rgb) {
   return String(buf);
 }
 
+// Free-text settings (printer name, SSID, ...) land inside value="..." or as
+// element text, so they must not be able to close the attribute or open a tag.
+static void appendHtmlEscaped(String& out, const char* s) {
+  for (; *s; s++) {
+    switch (*s) {
+      case '&':  out += "&amp;";  break;
+      case '<':  out += "&lt;";   break;
+      case '>':  out += "&gt;";   break;
+      case '"':  out += "&quot;"; break;
+      case '\'': out += "&#39;";  break;
+      default:   out += *s;       break;
+    }
+  }
+}
+
+static void setHtmlEscaped(String& out, const char* s) {
+  out = "";
+  appendHtmlEscaped(out, s);
+}
+
 // ---------------------------------------------------------------------------
 //  Resolve a single template placeholder to its value.
 //  Returns true if name was a known placeholder (even if value is empty).
@@ -89,12 +109,12 @@ static bool resolvePlaceholder(const char* name, String& out) {
   }
 
   // --- Printer ---
-  if (strcmp(name, "SSID") == 0)            { out = wifiSSID; return true; }
+  if (strcmp(name, "SSID") == 0)            { setHtmlEscaped(out, wifiSSID); return true; }
   if (strcmp(name, "MODE_LOCAL") == 0)      { out = cfg.mode == CONN_LOCAL ? "selected" : ""; return true; }
   if (strcmp(name, "MODE_CLOUD_ALL") == 0)  { out = isCloudMode(cfg.mode) ? "selected" : ""; return true; }
-  if (strcmp(name, "PNAME") == 0)           { out = cfg.name; return true; }
-  if (strcmp(name, "IP") == 0)              { out = cfg.ip; return true; }
-  if (strcmp(name, "SERIAL") == 0)          { out = cfg.serial; return true; }
+  if (strcmp(name, "PNAME") == 0)           { setHtmlEscaped(out, cfg.name); return true; }
+  if (strcmp(name, "IP") == 0)              { setHtmlEscaped(out, cfg.ip); return true; }
+  if (strcmp(name, "SERIAL") == 0)          { setHtmlEscaped(out, cfg.serial); return true; }
   if (strcmp(name, "REGION_US") == 0)       { out = cfg.region == REGION_US ? "selected" : ""; return true; }
   if (strcmp(name, "REGION_EU") == 0)       { out = cfg.region == REGION_EU ? "selected" : ""; return true; }
   if (strcmp(name, "REGION_CN") == 0)       { out = cfg.region == REGION_CN ? "selected" : ""; return true; }
@@ -106,14 +126,14 @@ static bool resolvePlaceholder(const char* name, String& out) {
     else {
       out = "Token active";
       const char* email = status["email"] | "";
-      if (email[0]) { out += " ("; out += email; out += ")"; }
+      if (email[0]) { out += " ("; appendHtmlEscaped(out, email); out += ")"; }
     }
 #else
     char tokenBuf[32];
     if (!loadCloudToken(tokenBuf, sizeof(tokenBuf))) { out = "No token set"; return true; }
     out = "Token active";
     char email[96];
-    if (loadCloudEmail(email, sizeof(email))) { out += " ("; out += email; out += ")"; }
+    if (loadCloudEmail(email, sizeof(email))) { out += " ("; appendHtmlEscaped(out, email); out += ")"; }
 #endif
     return true;
   }
@@ -126,12 +146,13 @@ static bool resolvePlaceholder(const char* name, String& out) {
   if (strcmp(name, "BL_DISP") == 0) {
     // Inline style for the Brightness card and the screensaver-brightness
     // field. Boards without a controllable backlight (7-pin round GC9A01
-    // modules wire BLK hardwired on, BACKLIGHT_PIN=-1) hide them entirely -
+    // modules wire BLK hardwired on, no backlight pin set) hide them entirely -
     // setBacklight() is a no-op there and the sliders would do nothing.
-#if defined(BACKLIGHT_PIN) && (BACKLIGHT_PIN >= 0)
+    // AMOLED panels dim through a DCS register instead of a pin.
+#if PANEL_BRIGHTNESS_DCS
     out = "";
 #else
-    out = "display:none";
+    out = (activeBacklightPin() >= 0) ? "" : "display:none";
 #endif
     return true;
   }
@@ -164,10 +185,10 @@ static bool resolvePlaceholder(const char* name, String& out) {
   // --- Network ---
   if (strcmp(name, "NET_DHCP") == 0)   { out = netSettings.useDHCP ? "selected" : ""; return true; }
   if (strcmp(name, "NET_STATIC") == 0) { out = netSettings.useDHCP ? "" : "selected"; return true; }
-  if (strcmp(name, "NET_IP") == 0)     { out = netSettings.staticIP; return true; }
-  if (strcmp(name, "NET_GW") == 0)     { out = netSettings.gateway; return true; }
-  if (strcmp(name, "NET_SN") == 0)     { out = netSettings.subnet; return true; }
-  if (strcmp(name, "NET_DNS") == 0)    { out = netSettings.dns; return true; }
+  if (strcmp(name, "NET_IP") == 0)     { setHtmlEscaped(out, netSettings.staticIP); return true; }
+  if (strcmp(name, "NET_GW") == 0)     { setHtmlEscaped(out, netSettings.gateway); return true; }
+  if (strcmp(name, "NET_SN") == 0)     { setHtmlEscaped(out, netSettings.subnet); return true; }
+  if (strcmp(name, "NET_DNS") == 0)    { setHtmlEscaped(out, netSettings.dns); return true; }
   if (strcmp(name, "SHOWIP") == 0)     { out = netSettings.showIPAtStartup ? "checked" : ""; return true; }
   if (strcmp(name, "MDNS_EN") == 0)    { out = netSettings.mdnsEnabled ? "checked" : ""; return true; }
   if (strcmp(name, "MDNS_HOST") == 0)  { out = netSettings.hostname; return true; }
@@ -410,9 +431,38 @@ static bool resolvePlaceholder(const char* name, String& out) {
 #endif
     out += "</div>";
 #if defined(BOARD_IS_WS_P4_7B)
-    out += "<div class=\"help-text\">Tap the screen to view all AMS trays, humidity and temperature; tap again to return. The AMS page closes after 30 s.</div>";
-#elif HAS_CARD_SKIN
+    out += "<div class=\"help-text\">Tap a spool to see filament details. Swipe the AMS panel to change pages.</div>";
+#elif HAS_TOUCH_ZONES
+    if (buttonType == BTN_TOUCHSCREEN)
+      out += "<div class=\"help-text\">Touchscreen swipes: sideways = next printer, up = AMS, "
+             "down = close it or show the clock. A tap on an AMS unit opens its details.</div>";
+#endif
+#if HAS_CARD_SKIN
     out += "<div class=\"help-text\" id=\"gestAmsNote\"><em>Switch status / AMS page</em> shows the other view on Ready and Print complete for 30 s.</div>";
+#endif
+    return true;
+  }
+  if (strcmp(name, "AMSG_ROW") == 0) {
+    // Only where filament left is printed as text: the Card style + AMS page,
+    // and the 480x480 AMS gauge. The classic strips draw bars only.
+#if HAS_CARD_SKIN || defined(DISPLAY_480x480) || defined(BOARD_IS_WS_P4_7B)
+    out  = "<label class=\"check-row\">";
+    out += "<input type=\"checkbox\" id=\"amsg\" value=\"1\" ";
+    out += dispSettings.amsGrams ? "checked" : "";
+    out += " onchange=\"toggleSetting('amsg',this.checked)\">";
+    out += "<label for=\"amsg\">Show filament left in grams</label>";
+    out += "</label>";
+    out += "<div class=\"help-text\" style=\"padding-left:28px\">Bambu spools report their weight, so the AMS shows e.g. 810g instead of 81%. "
+           "Spools without that data keep the percentage. ";
+#if defined(BOARD_IS_WS_P4_7B)
+    out += "Shown on the dashboard and filament details.</div>";
+#elif HAS_CARD_SKIN
+    out += "Shown by the Card style and the AMS page.</div>";
+#else
+    out += "Shown by the AMS gauge.</div>";
+#endif
+#else
+    out = "";
 #endif
     return true;
   }
@@ -435,8 +485,9 @@ static bool resolvePlaceholder(const char* name, String& out) {
     return true;
   }
   if (strcmp(name, "PANEL_CARD_DISP") == 0) {
-    // Hardware > Display panel holds only the 240x320 rows below.
-#if defined(DISPLAY_240x320)
+    // Hardware > Display panel holds only the 240x320 rows and the runtime
+    // backlight pin row below.
+#if defined(DISPLAY_240x320) || BACKLIGHT_PIN_RUNTIME
     out = "";
 #else
     out = "display:none";
@@ -475,6 +526,38 @@ static bool resolvePlaceholder(const char* name, String& out) {
 #endif
     return true;
   }
+  if (strcmp(name, "BLPIN_ROW") == 0) {
+#if BACKLIGHT_PIN_RUNTIME
+    out  = "<div class=\"field\">";
+    out += "<label for=\"blpin\">Backlight (BLK) GPIO pin</label>";
+    out += "<div class=\"hstack\">";
+    out += "<input type=\"number\" id=\"blpin\" class=\"mono\" min=\"0\" max=\"48\" value=\"";
+    out += String(dispSettings.backlightPin);
+    out += "\" style=\"max-width:120px\">";
+    out += "<button type=\"button\" class=\"btn\" onclick=\"saveBlPin(this)\">Save &amp; reboot</button>";
+    out += "</div>";
+    out += "<div class=\"hint\" id=\"blpinHint\">0 = 7-pin module without a BLK pin (backlight always on, no dimming). "
+           "8-pin module: wire BLK to a free GPIO (e.g. ";
+    out += String(BACKLIGHT_PIN_SUGGEST);
+    out += ") and enter it here to enable brightness and night dimming.</div>";
+    out += "</div>";
+#else
+    out = "";
+#endif
+    return true;
+  }
+  if (strcmp(name, "TOUCH_TEST_ROW") == 0) {
+#if HAS_TOUCH_ZONES
+    // Shown by app.js only while Button type = Touchscreen.
+    out  = "<div class=\"field\" id=\"touchTestRow\" style=\"display:none\">";
+    out += "<button type=\"button\" class=\"btn\" onclick=\"touchTestNow(this)\">Touch test</button>";
+    out += "<div class=\"hint\">Puts targets on the screen: tap them to check that touches land "
+           "where your finger is. Hold a finger still for 2 s to close.</div></div>";
+#else
+    out = "";
+#endif
+    return true;
+  }
   if (strcmp(name, "CARD_SKIN_ROW") == 0) {
 #if HAS_CARD_SKIN
     // Print-screen style + its two options. Same /save/toggle path
@@ -486,7 +569,7 @@ static bool resolvePlaceholder(const char* name, String& out) {
     out  = "<div class=\"field\"><label for=\"card\">Print screen style</label>";
     out += "<select id=\"card\" onchange=\"toggleSetting('card',this.value);applyCardsHints()\">";
     opt(out, dispSettings.cardStyle, 0, "Gauges");
-    opt(out, dispSettings.cardStyle, 1, "Cards (beta)");
+    opt(out, dispSettings.cardStyle, 1, "Cards");
     out += "</select>";
     out += "<span class=\"text-dim small\">Settings that only apply to Gauges are hidden while Cards is picked; split view keeps the gauges.</span></div>";
     out += "<div id=\"cardOpts\">";
@@ -904,7 +987,7 @@ static bool resolvePlaceholder(const char* name, String& out) {
       out += String(i);
       out += "\">";
       const char* nm = printers[i].config.name;
-      if (nm[0] != '\0') out += nm;
+      if (nm[0] != '\0') appendHtmlEscaped(out, nm);
       else { out += "Printer "; out += String(i + 1); }
       out += "</option>";
     }

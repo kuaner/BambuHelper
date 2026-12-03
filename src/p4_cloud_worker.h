@@ -5,6 +5,8 @@
 #include "bambu_state.h"
 #include "p4_ui_state.h"
 
+struct PortalAuthRecord;
+bool p4CloudSavePortalAuth(const PortalAuthRecord& record);
 void p4CloudWorkerStart();
 void p4CloudCameraReload();
 // Optional cloud and camera transfers are serialized without blocking.

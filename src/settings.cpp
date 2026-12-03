@@ -207,6 +207,7 @@ void defaultDisplaySettings(DisplaySettings& ds) {
   ds.invertColors = false;
   ds.cydPanelClassic = false;
   ds.cyd32eVariant = false;
+  ds.backlightPin = 0;
   ds.roundSkin = 0;
 #if defined(DISPLAY_1024x600)
   ds.cardStyle = 1;  // big screen starts with task name, AMS and temperatures
@@ -225,6 +226,7 @@ void defaultDisplaySettings(DisplaySettings& ds) {
   ds.hideClockDate = false;
   ds.showClockInfo = false;
   ds.amsTrayTypes = true;       // default ON: preserves existing per-tray labels
+  ds.amsGrams = false;          // default %: grams only on spools with a weight
   ds.buttonPowerControl = false;  // #136: default OFF (opt-in per device)
   ds.gestTap = GT_SMART;
   ds.gestDouble = GD_OFF;
@@ -428,6 +430,20 @@ static void loadGaugeLabel(const char* key, char* out, size_t outLen) {
   sanitizeGaugeLabel(raw.c_str(), out, outLen);  // defend against corrupt NVS
 }
 
+// Named resolver: the backlight GPIO in effect. A build-time pin wins; runtime
+// boards take the portal pin, re-vetted against the board's static reservations
+// so a corrupt NVS byte can never drive a display or flash line.
+int8_t activeBacklightPin() {
+#if defined(BACKLIGHT_PIN) && BACKLIGHT_PIN >= 0
+  return BACKLIGHT_PIN;
+#elif BACKLIGHT_PIN_RUNTIME
+  uint8_t p = dispSettings.backlightPin;
+  return (p != 0 && isBoardPinFree(p)) ? (int8_t)p : -1;
+#else
+  return -1;
+#endif
+}
+
 // ---------------------------------------------------------------------------
 //  Load settings
 // ---------------------------------------------------------------------------
@@ -612,6 +628,7 @@ void loadSettings() {
   dispSettings.invertColors = prefs.getBool("dsp_inv", def.invertColors);
   dispSettings.cydPanelClassic = prefs.getBool("dsp_cydcls", def.cydPanelClassic);
   dispSettings.cyd32eVariant = prefs.getBool("dsp_cyd32e", def.cyd32eVariant);
+  dispSettings.backlightPin = prefs.getUChar("dsp_blpin", def.backlightPin);
   dispSettings.roundSkin = prefs.getUChar("dsp_rskin", def.roundSkin);
   if (dispSettings.roundSkin > 2) dispSettings.roundSkin = 0;
   dispSettings.cardStyle = prefs.getUChar("dsp_card", def.cardStyle);
@@ -637,6 +654,7 @@ void loadSettings() {
   dispSettings.hideClockDate = prefs.getBool("dsp_clkhd", def.hideClockDate);
   dispSettings.showClockInfo = prefs.getBool("dsp_clkif", def.showClockInfo);
   dispSettings.amsTrayTypes = prefs.getBool("dsp_amst", def.amsTrayTypes);
+  dispSettings.amsGrams = prefs.getBool("dsp_amsg", def.amsGrams);
   dispSettings.buttonPowerControl = prefs.getBool("dsp_btpw", def.buttonPowerControl);
   dispSettings.gestTap  = prefs.getUChar("dsp_gtap", def.gestTap);
   if (dispSettings.gestTap > GT_WAKE) dispSettings.gestTap = GT_SMART;
@@ -814,7 +832,7 @@ void loadSettings() {
   rotState.lastRotateMs = 0;
 
   // Button settings
-#if defined(USE_CST816) || defined(USE_CST328) || defined(USE_XPT2046) || defined(USE_FT5X06) || defined(USE_FT6336) || defined(USE_AXS_TOUCH) || defined(USE_GT911) || defined(TOUCH_CS)
+#if defined(USE_CST816) || defined(USE_CST328) || defined(USE_XPT2046) || defined(USE_FT5X06) || defined(USE_FT6336) || defined(USE_AXS_TOUCH) || defined(USE_ST77922_TOUCH) || defined(USE_GT911) || defined(USE_CST92XX) || defined(TOUCH_CS)
   buttonType = (ButtonType)prefs.getUChar("btn_type", BTN_TOUCHSCREEN);
 #else
   buttonType = (ButtonType)prefs.getUChar("btn_type", BTN_DISABLED);
@@ -1064,6 +1082,7 @@ void saveSettings() {
   prefs.putBool("dsp_inv", dispSettings.invertColors);
   prefs.putBool("dsp_cydcls", dispSettings.cydPanelClassic);
   prefs.putBool("dsp_cyd32e", dispSettings.cyd32eVariant);
+  prefs.putUChar("dsp_blpin", dispSettings.backlightPin);
   prefs.putUChar("dsp_rskin", dispSettings.roundSkin);
   prefs.putUChar("dsp_card", dispSettings.cardStyle);
   prefs.putUChar("dsp_cleft", dispSettings.cardLeft);
@@ -1078,6 +1097,7 @@ void saveSettings() {
   prefs.putBool("dsp_clkhd", dispSettings.hideClockDate);
   prefs.putBool("dsp_clkif", dispSettings.showClockInfo);
   prefs.putBool("dsp_amst", dispSettings.amsTrayTypes);
+  prefs.putBool("dsp_amsg", dispSettings.amsGrams);
   prefs.putBool("dsp_btpw", dispSettings.buttonPowerControl);
   prefs.putUChar("dsp_gtap", dispSettings.gestTap);
   prefs.putUChar("dsp_gdbl", dispSettings.gestDouble);

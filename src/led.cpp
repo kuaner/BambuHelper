@@ -143,9 +143,18 @@ bool isLedPinAllowed(uint8_t pin) {
 #endif
 
   // Generic dynamic conflicts (all boards)
-  if (pin == BACKLIGHT_PIN) return false;
+  int8_t bl = activeBacklightPin();
+  if (bl >= 0 && pin == (uint8_t)bl) return false;
   if (buzzerSettings.enabled && pin == buzzerSettings.pin) return false;
   if (buttonType != BTN_DISABLED && pin == buttonPin) return false;
+
+  return isBoardPinFree(pin);
+}
+
+// Static per-board reservations only (display bus, touch, flash/PSRAM, USB...).
+// Also vets the portal backlight pin, which must not see the dynamic checks above.
+bool isBoardPinFree(uint8_t pin) {
+  if (pin == 0) return false;
 
 #if defined(BOARD_IS_DIY)
   // Standalone (not part of the board #elif chain below): a DIY+C3 build must
@@ -247,6 +256,16 @@ bool isLedPinAllowed(uint8_t pin) {
   if (pin >= 26 && pin <= 37) return false;                                        // SPI flash + PSRAM (qio_opi)
   if (pin > 48) return false;
 
+#elif defined(BOARD_IS_FNK0104S)
+  // Freenove FNK0104S (ST7796 SPI + FT6336 I2C); backlight 45 is caught above
+  if (pin == 10 || pin == 11 || pin == 12 || pin == 46) return false;             // display SPI (CS/MOSI/SCLK/DC)
+  if (pin == 15 || pin == 16 || pin == 17 || pin == 18) return false;             // FT6336 touch I2C + INT/RST
+  if (pin == 1 || (pin >= 4 && pin <= 8)) return false;                            // ES8311 I2S + amp enable
+  if ((pin >= 38 && pin <= 41) || pin == 47 || pin == 48) return false;            // microSD SD_MMC
+  if (pin == 19 || pin == 20) return false;                                        // USB CDC D-/D+
+  if (pin >= 26 && pin <= 37) return false;                                        // SPI flash + PSRAM (qio_opi)
+  if (pin > 48) return false;
+
 #elif defined(BOARD_IS_SC01PLUS)
   // Panlee WT32-SC01 Plus (ST7796 8-bit 8080 parallel + FT6336 I2C)
   if (pin == 0 || pin == 3 || pin == 8 || pin == 9 ||
@@ -268,6 +287,30 @@ bool isLedPinAllowed(uint8_t pin) {
   if (pin == 2 || pin == 41 || pin == 42) return false;                            // NS4168 I2S audio
   if (pin == 19 || pin == 20) return false;                                        // USB CDC D-/D+
   if (pin >= 26 && pin <= 37) return false;                                        // SPI flash + PSRAM (qio_opi)
+  if (pin > 48) return false;
+
+#elif defined(BOARD_IS_AMOLED175)
+  // Waveshare ESP32-S3-Touch-AMOLED-1.75 (CO5300 QSPI 466x466 + CST9217)
+  if (pin >= 4 && pin <= 7) return false;                                          // display QSPI D0-D3
+  if (pin == 12 || pin == 38 || pin == 39) return false;                           // display CS/SCK/RST
+  if (pin == 14 || pin == 15) return false;                                        // shared I2C (touch, PMU, codecs, IMU, RTC)
+  if (pin == 11 || pin == 40) return false;                                        // CST9217 INT/RST
+  if (pin >= 1 && pin <= 3) return false;                                          // microSD CMD/CLK/D0
+  if (pin >= 8 && pin <= 10) return false;                                         // I2S DOUT/SCLK/DIN
+  if (pin == 42 || pin == 45 || pin == 46) return false;                           // I2S MCLK/LRCK + speaker PA
+  if (pin == 19 || pin == 20) return false;                                        // USB CDC D-/D+
+  if (pin >= 26 && pin <= 37) return false;                                        // SPI flash + PSRAM (qio_opi)
+  if (pin > 48) return false;
+
+#elif defined(BOARD_IS_ES3C35P)
+  // LCDwiki ES3C35P (ST77922 QSPI 320x480, touch inside the display IC)
+  if (pin == 9 || pin == 10 || pin == 11 || pin == 12 || pin == 13 || pin == 14) return false; // display QSPI
+  if (pin == 41) return false;                                                     // backlight
+  if (pin == 38 || pin == 39 || pin == 47 || pin == 48) return false;              // touch I2C SDA/SCL + INT + RST
+  if (pin == 2 || pin == 3 || pin == 4 || pin == 5 || pin == 6 || pin == 7) return false; // SD card (4-bit SDIO)
+  if (pin == 1 || pin == 8 || pin == 40) return false;                             // audio amp EN, battery sense, WS2812
+  if (pin == 19 || pin == 20) return false;                                        // USB CDC D-/D+
+  if (pin >= 26 && pin <= 37) return false;                                        // SPI flash + PSRAM
   if (pin > 48) return false;
 
 #elif defined(BOARD_IS_C3)

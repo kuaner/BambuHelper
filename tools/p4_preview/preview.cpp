@@ -158,7 +158,8 @@ int main(int argc,char** argv) {
   followP4ActiveAms(v,s.ams);assert(v.amsPage==1&&v.amsManual);
   assert(v.showCamera);
   p4DashboardGesture(v,s,Gesture::Tap,{500,180}); assert(v.page==-1);
-  p4DashboardGesture(v,s,Gesture::Tap,{500,500}); assert(v.page==-1);
+  p4DashboardGesture(v,s,Gesture::Tap,{500,500}); assert(v.page==1 && v.amsPage==1);
+  p4DashboardGesture(v,s,Gesture::Tap,{924,38}); assert(v.page==-1);
   p4DashboardGesture(v,s,Gesture::Tap,{180,200}); assert(v.page==-1&&!v.showCamera);
   p4DashboardGesture(v,s,Gesture::Tap,{180,200}); assert(v.page==-1&&v.showCamera);
   p4DashboardGesture(v,s,Gesture::Tap,{924,38}); assert(v.page==0); render("detail-job");
@@ -206,5 +207,19 @@ int main(int argc,char** argv) {
   for(int i=0;i<6;++i) { s.ams.units[i].present=true; s.ams.units[i].id=i<4?i:128+i-4; }
   v.amsPage=5; render("overflow-ams-ht");
   snprintf(p.config.serial,sizeof(p.config.serial),"039-DEMO"); render("a1-idle");
+  snprintf(p.config.serial,sizeof(p.config.serial),"32X-DEMO");
+  s.ams = {}; s.ams.present = true; s.ams.unitCount = s.ams.trayUnitCount = 3;
+  for (unsigned i = 0; i < 3; ++i) {
+    auto& unit = s.ams.units[i];
+    unit.present = true; unit.id = 32; unit.trayBase = 4*i; unit.trayCount = i == 2 ? 1 : 4;
+  }
+  s.ams.trays[8].present = true; s.ams.trays[8].remain = 55; s.ams.trays[8].weightG = 750;
+  snprintf(s.ams.trays[8].type, sizeof(s.ams.trays[8].type), "PLA");
+  p4UiSettings.dispSettings.amsGrams = true;
+  assert(filamentGramsLeft(55,750) == 413 && filamentGramsLeft(-1,750) < 0 && filamentGramsLeft(55,0) < 0);
+  s.ams.activeTray=8; v={}; followP4ActiveAms(v,s.ams); assert(v.amsPage==2);
+  render("ams-3h-tray-nine");
+  p4DashboardGesture(v,s,Gesture::Tap,{500,500}); assert(v.page==1 && v.amsPage==2);
+  render("ams-3h-detail");
   frame.setFont(nullptr); frame.deleteSprite(); releaseCachedFonts();
 }

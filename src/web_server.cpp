@@ -38,6 +38,8 @@
 #include "clock_mode.h"
 #include "clock_pong.h"
 #include "hms_lookup.h"
+#include "portal_auth.h"
+#include "touch_zones.h"
 #include <WebServer.h>
 #include <WiFi.h>
 #include <ArduinoJson.h>
@@ -388,6 +390,8 @@ static void readDisplayFromForm() {
 static void handleRoot() {
   if (isAPMode()) {
     serveApPage();
+  } else if (!portalAuthOk()) {
+    portalAuthSendLoginPage();
   } else {
     serveMainPage();
   }
@@ -751,10 +755,14 @@ static void handleStatus() {
   // same information in fewer bytes, and the card wants it per row anyway.
   if (dispSettings.hmsEnabled && (st.printError != 0 || st.hmsCount > 0)) {
     char codeBuf[HMS_CODE_FULL_STR_LEN];
+    // Model prefix of the serial: picks the mirror's per-model wording.
+    char model[4];
+    strlcpy(model, printers[slot].config.serial, sizeof(model));
+    doc["errModel"] = model;
     if (st.printError != 0) {
       printErrorFormatCode(st.printError, codeBuf, sizeof(codeBuf));
       doc["printError"] = codeBuf;
-      const char* peText = printErrorLookupText(st.printError);
+      const char* peText = printErrorLookupText(printers[slot].config.serial, st.printError);
       if (peText) doc["printErrorText"] = peText;
       // The card says "Canceled", not "error", for a stop the user asked for.
       if (printErrorIsCancel(st.printError)) doc["printErrorCancel"] = true;
@@ -772,7 +780,7 @@ static void handleStatus() {
         if (hmsIsBaseline(st, st.hms[i].attr, st.hms[i].code)) e["baseline"] = true;
         // Only on boards carrying the table. Elsewhere the card falls back to
         // the published mirror, which the browser can reach and we cannot.
-        const char* text = hmsLookupText(st.hms[i].attr, st.hms[i].code);
+        const char* text = hmsLookupText(printers[slot].config.serial, st.hms[i].attr, st.hms[i].code);
         if (text) e["text"] = text;
       }
       if (st.hmsOverflow) doc["hmsOverflow"] = (uint8_t)(st.hmsTotal - st.hmsCount);
@@ -785,8 +793,8 @@ static void handleStatus() {
   // Device-wide (new design's Detected Hardware + WiFi live KV)
   doc["heap_kb"] = ESP.getFreeHeap() / 1024;
   doc["uptime"] = (uint32_t)(millis() / 1000);
-  P4NetworkStatus network{};
 #if defined(BOARD_IS_WS_P4_7B)
+  P4NetworkStatus network{};
   p4HttpNetworkSnapshot(network);
   doc["rssi"] = network.rssi;
   doc["ip"] = network.ip;
@@ -855,8 +863,10 @@ static void handleReset() {
 #else
   server.send(200, "text/html",
     "<html><body style='background:#0D1117;color:#E6EDF3;text-align:center;padding-top:80px;font-family:sans-serif'>"
-    "<h2 style='color:#F85149'>Factory Reset</h2><p>Restarting...</p></body></html>");
-  resetSettings();
+    "<h2 style='color:#F85149'>Factory Reset</h2>"
+    "<p>Restarting...</p></body></html>");
+  portalAuthFactoryReset();
+  resetSettings();  // clears NVS and calls ESP.restart()
 #endif
 }
 
@@ -926,10 +936,13 @@ static void handleDebug() {
       const AmsUnit& unit = st.ams.units[ai];
       JsonObject a = amsUnits.add<JsonObject>();
       a["id"] = unit.id;
+      a["first_slot"] = unit.trayBase + 1;
+      a["slot_count"] = unit.trayCount;
+      if (unit.zone != AMS_ZONE_NONE) a["zone"] = unit.zone;
       a["humidity_level"] = unit.humidity;
       a["humidity_percent_known"] = unit.humidityRawKnown;
       if (hasAmsHumidityPercent(unit)) a["humidity_percent"] = unit.humidityRaw;
-      a["temperature"] = unit.temp;
+      if (unit.tempKnown || unit.temp != 0) a["temperature"] = unit.temp;
     }
 #endif
 #if HAS_HMS_UI
@@ -939,7 +952,7 @@ static void handleDebug() {
     if (st.printError != 0) {
       printErrorFormatCode(st.printError, codeBuf, sizeof(codeBuf));
       p["print_error"] = codeBuf;
-      const char* peText = printErrorLookupText(st.printError);
+      const char* peText = printErrorLookupText(printers[i].config.serial, st.printError);
       if (peText) p["print_error_text"] = peText;
     }
     if (st.hmsCount > 0) {
@@ -951,7 +964,7 @@ static void handleDebug() {
         e["sev"] = hmsSeverityOf(st.hms[k].code);
         e["module"] = hmsModuleLabel(st.hms[k].attr);
         e["baseline"] = hmsIsBaseline(st, st.hms[k].attr, st.hms[k].code);
-        const char* text = hmsLookupText(st.hms[k].attr, st.hms[k].code);
+        const char* text = hmsLookupText(printers[i].config.serial, st.hms[k].attr, st.hms[k].code);
         if (text) e["text"] = text;
       }
       p["hms_total"] = st.hmsTotal;
@@ -1035,6 +1048,7 @@ static void handleDebug() {
   switch (ui.screen) {
     case SCREEN_CLOCK: doc["screen"] = ui.manualStandby ? "manual_clock" : "clock"; break;
     case SCREEN_OFF:   doc["screen"] = "off"; break;
+    case SCREEN_PORTAL_PIN: doc["screen"] = "portal_pin"; break;
     case SCREEN_AMS:   doc["screen"] = "ams"; break;
     default:           doc["screen"] = "status"; break;
   }
@@ -1197,6 +1211,27 @@ static void handleToggleSetting() {
   else if (key == "invcol")  dispSettings.invertColors = on;
   else if (key == "cydcls")  dispSettings.cydPanelClassic = on;
   else if (key == "cyd32e")  dispSettings.cyd32eVariant = on;
+#if BACKLIGHT_PIN_RUNTIME
+  else if (key == "blpin") {
+    // 0 = no BLK pin. A pin must be free on this board and not taken by the
+    // button, buzzer or LED; re-saving the current pin is always fine.
+    long p = server.arg("val").toInt();
+    bool ok = (p == 0) || (p == dispSettings.backlightPin);
+    if (!ok && p > 0 && p <= 48 && isLedPinAllowed((uint8_t)p)) {
+      uint8_t u = (uint8_t)p;
+      bool rgb = (ledSettings.driver == LED_DRV_RGB);
+      bool ledUses = ledSettings.enabled &&
+                     (u == ledSettings.pin ||
+                      (rgb && (u == ledSettings.pinG || u == ledSettings.pinB)));
+      ok = !ledUses;
+    }
+    if (!ok) {
+      server.send(400, "text/plain", "Pin not available");
+      return;
+    }
+    dispSettings.backlightPin = (uint8_t)p;
+  }
+#endif
   else if (key == "rskin")   dispSettings.roundSkin = (uint8_t)constrain(server.arg("val").toInt(), 0, 2);
 #if HAS_CARD_SKIN
   else if (key == "card")    dispSettings.cardStyle  = (uint8_t)constrain(server.arg("val").toInt(), 0, 1);
@@ -1208,6 +1243,7 @@ static void handleToggleSetting() {
   else if (key == "p9s")     dispSettings.portrait9Slots = on;
   else if (key == "clkinfo") dispSettings.showClockInfo = on;
   else if (key == "amst")    dispSettings.amsTrayTypes = on;
+  else if (key == "amsg")    dispSettings.amsGrams = on;
   else if (key == "btnpwr") {
     if (on) dispSettings.gestDouble = GD_PLUG;
     else if (dispSettings.gestDouble == GD_PLUG) dispSettings.gestDouble = GD_OFF;
@@ -1265,8 +1301,9 @@ static void handleToggleSetting() {
 #if defined(BOARD_IS_WS_P4_7B)
   if (key == "cydcls" || key == "cyd32e") p4WebRequestRestart(800);
 #else
-  if (key == "cydcls") scheduleRestart(800);
-  if (key == "cyd32e") scheduleRestart(800);
+  if (key == "cydcls") scheduleRestart(800);  // panel swap needs a fresh init
+  if (key == "cyd32e") scheduleRestart(800);  // re-init amp enable + RGB pins cleanly
+  if (key == "blpin")  scheduleRestart(800);  // release the old pin, re-run pin sanitizers
 #endif
   if (key == "rskin") triggerDisplayTransition();  // repaint print dashboard with the new skin
   if (key == "card" || key == "cleft" || key == "cbot" || key == "cready") triggerDisplayTransition();
@@ -1275,7 +1312,7 @@ static void handleToggleSetting() {
   if (key == "clkhd") { resetClock(); triggerDisplayTransition(); }
   if (key == "hidelp") triggerDisplayTransition();  // repaint status bar with/without readout
   if (key == "rotsplit" || key == "rotsplitf") triggerDisplayTransition();  // flip split layout live
-  if (key == "amst") triggerDisplayTransition();  // force AMS-zone repaint
+  if (key == "amst" || key == "amsg") triggerDisplayTransition();  // force AMS-zone repaint
 #ifdef BOARD_LOW_RAM
   if (key == "dualp") {
     if (!on && rotState.displayIndex == 1) {
@@ -1632,6 +1669,14 @@ static void handleCloudSelfTest() {
 // "Test" button next to the edge-glow settings: preview the configured effect
 // for ~5 s on whatever screen is up. Accepts the picker's current color so the
 // preview matches even before the user hits Save (applied live, not persisted).
+#if HAS_TOUCH_ZONES
+// Touch test screen: POST on=1/0 opens/closes it, GET returns the recorded taps.
+static void handleTouchTest() {
+  if (server.method() == HTTP_POST) touchTestRequest(server.arg("on") != "0");
+  server.send(200, "application/json", touchTestJson());
+}
+#endif
+
 static void handleGlowTest() {
   if (server.hasArg("clr")) dispSettings.glowColor = htmlToRgb565(server.arg("clr").c_str());
   glowStartTest(rotState.displayIndex);
@@ -1688,18 +1733,21 @@ static void handlePrinterConfig() {
   // funcs actually reported by this printer). H2C reports func 0/1/2/4, X2D
   // reports 0/2/5/6 — so the UI gates each gauge on its specific bit instead
   // of a coarse "has airduct" boolean (which would falsely enable Aux-Right on H2C).
-  doc["hasAuxFanRight"] = (st.airductFuncs & (1u << 6)) != 0;  // X2D only
+  doc["hasAuxFanRight"] = (st.airductFuncs & (1u << 6)) != 0;  // X2D + H3C
   doc["hasExhaustFan"]  = (st.airductFuncs & (1u << 2)) != 0;  // X2D + H2C
-  doc["hasDualNozzle"]  = st.dualNozzle;                       // H2D/H2C/X2D per-nozzle temp gauges
+  // H2D/H2C/X2D per-nozzle temp gauges. Serial fallback: the live flag needs the
+  // first extruder report, so the portal would hide the options right after boot.
+  doc["hasDualNozzle"]  = st.dualNozzle || isDualNozzleSerial(cfg.serial);
   doc["hasTasmota"]     = tasmotaConfiguredForSlot(slot);      // gates the Power gauge option
 #if BOARD_HAS_CAMERA
   // Camera gauge: only LAN-mode P1/A1 with an access code serve the port-6000
-  // chamber image. (P1S=01P, P1P=01S, A1=039, A1mini=030.)
+  // chamber image. (P1S=01P, P1P=01S, A1=039, A1mini=030, A2L=26A.)
   {
     const char* cs = cfg.serial;
     bool p1a1 = strlen(cs) >= 3 &&
                 (strncmp(cs, "01P", 3) == 0 || strncmp(cs, "01S", 3) == 0 ||
-                 strncmp(cs, "039", 3) == 0 || strncmp(cs, "030", 3) == 0);
+                 strncmp(cs, "039", 3) == 0 || strncmp(cs, "030", 3) == 0 ||
+                 strncmp(cs, "26A", 3) == 0);
     doc["hasLanCamera"] = (cfg.mode == CONN_LOCAL) && cfg.accessCode[0] && p1a1;
   }
 #else
@@ -2243,6 +2291,7 @@ static void handleSettingsExport() {
   disp["hideClockDate"] = dispSettings.hideClockDate;
   disp["showClockInfo"] = dispSettings.showClockInfo;
   disp["amsTrayTypes"] = dispSettings.amsTrayTypes;
+  disp["amsGrams"] = dispSettings.amsGrams;
   disp["landscape8Slots"] = dispSettings.landscape8Slots;
   disp["portrait9Slots"] = dispSettings.portrait9Slots;
   disp["buttonPowerControl"] = dispSettings.buttonPowerControl;
@@ -2624,6 +2673,7 @@ static void handleSettingsImportFinish() {
     if (disp["hideClockDate"].is<bool>()) dispSettings.hideClockDate = disp["hideClockDate"].as<bool>();
     if (disp["showClockInfo"].is<bool>()) dispSettings.showClockInfo = disp["showClockInfo"].as<bool>();
     if (disp["amsTrayTypes"].is<bool>())  dispSettings.amsTrayTypes = disp["amsTrayTypes"].as<bool>();
+    if (disp["amsGrams"].is<bool>())      dispSettings.amsGrams = disp["amsGrams"].as<bool>();
     if (disp["landscape8Slots"].is<bool>()) dispSettings.landscape8Slots = disp["landscape8Slots"].as<bool>();
     if (disp["portrait9Slots"].is<bool>())  dispSettings.portrait9Slots = disp["portrait9Slots"].as<bool>();
     if (disp["buttonPowerControl"].is<bool>()) {
@@ -3336,10 +3386,26 @@ static void handleCaptiveDetect() {
   server.send(302, "text/plain", "");
 }
 
+// Portal security: every route except the sign-in page, /status, the static
+// assets and the AP-mode captive probes goes through the guard. Upload chunks
+// are dropped silently when not signed in, so nothing reaches flash; the
+// finish handler then answers 401.
+// One out-of-line helper per shape keeps each route a plain call; wrapping
+// std::functions at every call site cost ~10 KB on the 4 MB boards.
+typedef void (*RouteFn)();
+void __attribute__((noinline)) onG(const char* uri, HTTPMethod m, RouteFn fn) {
+  server.on(uri, m, [fn]() { if (portalAuthGuard()) fn(); });
+}
+static void __attribute__((noinline)) onGU(const char* uri, HTTPMethod m, RouteFn fn, RouteFn up) {
+  server.on(uri, m, [fn]() { if (portalAuthGuard()) fn(); }, [up]() { if (portalAuthOk()) up(); });
+}
+
 void initWebServer() {
 #if !defined(BOARD_IS_WS_P4_7B)
-  registerP4CameraRoutes();
+  portalAuthInit();
 #endif
+  portalAuthRegisterRoutes();
+  registerP4CameraRoutes();
   // Captive portal detection endpoints (must be before onNotFound)
   server.on("/generate_204", HTTP_GET, handleCaptiveDetect);        // Android/Samsung
   server.on("/gen_204", HTTP_GET, handleCaptiveDetect);              // Android alt
@@ -3348,73 +3414,73 @@ void initWebServer() {
   server.on("/canonical.html", HTTP_GET, handleCaptiveDetect);       // Firefox
 
   server.on("/", HTTP_GET, handleRoot);
-  server.on("/save/wifi", HTTP_POST, handleSaveWifi);
-  server.on("/wifi/diag", HTTP_GET, handleWifiDiag);
-  server.on("/wifi/scan", HTTP_GET, handleWifiScan);
-  server.on("/save/printer", HTTP_POST, handleSavePrinter);
-  server.on("/save/gaugelayout", HTTP_POST, handleSaveGaugeLayout);
-  server.on("/save/rotation", HTTP_POST, handleSaveRotation);
-  server.on("/save/power", HTTP_POST, handleSavePower);
+  onG("/save/wifi", HTTP_POST, handleSaveWifi);
+  onG("/wifi/diag", HTTP_GET, handleWifiDiag);
+  onG("/wifi/scan", HTTP_GET, handleWifiScan);
+  onG("/save/printer", HTTP_POST, handleSavePrinter);
+  onG("/save/gaugelayout", HTTP_POST, handleSaveGaugeLayout);
+  onG("/save/rotation", HTTP_POST, handleSaveRotation);
+  onG("/save/power", HTTP_POST, handleSavePower);
 #if !defined(BOARD_IS_WS_P4_7B)
-  server.on("/power/config", HTTP_GET, handleGetPowerConfig);
-  server.on("/power/stats",  HTTP_GET, handleGetPowerStats);
-  server.on("/power/control", HTTP_POST, handlePowerControl);
+  onG("/power/config", HTTP_GET, handleGetPowerConfig);
+  onG("/power/stats",  HTTP_GET, handleGetPowerStats);
+  onG("/power/control", HTTP_POST, handlePowerControl);
 #endif
-  server.on("/buzzer/test", HTTP_POST, handleBuzzerTest);
-  server.on("/led/preview", HTTP_POST, handleLedPreview);
-  server.on("/led/test",    HTTP_POST, handleLedTest);
-  server.on("/printer/config", HTTP_GET, handlePrinterConfig);
-  server.on("/printer/clear", HTTP_POST, handleClearPrinter);
-  server.on("/light/config", HTTP_POST, handleLightConfig);
-  server.on("/light/set", HTTP_POST, handleLightSet);
-  server.on("/apply", HTTP_POST, handleApply);
-  server.on("/brightness", HTTP_GET, handleBrightnessPreview);
+  onG("/buzzer/test", HTTP_POST, handleBuzzerTest);
+  onG("/led/preview", HTTP_POST, handleLedPreview);
+  onG("/led/test",    HTTP_POST, handleLedTest);
+  onG("/printer/config", HTTP_GET, handlePrinterConfig);
+  onG("/printer/clear", HTTP_POST, handleClearPrinter);
+  onG("/light/config", HTTP_POST, handleLightConfig);
+  onG("/light/set", HTTP_POST, handleLightSet);
+  onG("/apply", HTTP_POST, handleApply);
+  onG("/brightness", HTTP_GET, handleBrightnessPreview);
   server.on("/status", HTTP_GET, handleStatus);
-  server.on("/api/timezones", HTTP_GET, handleTimezones);
-  server.on("/reset", HTTP_GET, handleReset);
-  server.on("/reboot", HTTP_POST, handleReboot);
-  server.on("/debug", HTTP_GET, handleDebug);
-  server.on("/card.bmp", HTTP_GET, handleCardBmp);
-  server.on("/screen.bmp", HTTP_GET, handleScreenBmp);
+  onG("/api/timezones", HTTP_GET, handleTimezones);
+  onG("/reset", HTTP_GET, handleReset);
+  onG("/reboot", HTTP_POST, handleReboot);
+  onG("/debug", HTTP_GET, handleDebug);
+  onG("/card.bmp", HTTP_GET, handleCardBmp);
+  onG("/screen.bmp", HTTP_GET, handleScreenBmp);
 #if defined(BOARD_IS_WS_P4_7B)
-  server.on("/display/ams", HTTP_POST, []() {
+  onG("/display/ams", HTTP_POST, []() {
     bool changed = p4UiToggleAms();
     server.send(changed ? 200 : 409, "application/json",
       changed ? "{\"status\":\"ok\"}" : "{\"status\":\"error\",\"message\":\"No AMS data available on this screen\"}");
   });
 #endif
-  server.on("/debug/toggle", HTTP_POST, handleDebugToggle);
-  server.on("/save/toggle", HTTP_POST, handleToggleSetting);
-  server.on("/glow/test", HTTP_POST, handleGlowTest);
+  onG("/debug/toggle", HTTP_POST, handleDebugToggle);
+  onG("/save/toggle", HTTP_POST, handleToggleSetting);
+  onG("/glow/test", HTTP_POST, handleGlowTest);
   server.on("/app.css", HTTP_GET, handleAppCss);
   server.on("/app.js", HTTP_GET, handleAppJs);
-  server.on("/cloud/logout", HTTP_POST, handleCloudLogout);
-  server.on("/cloud/printers", HTTP_GET, handleCloudPrinters);
+  onG("/cloud/logout", HTTP_POST, handleCloudLogout);
+  onG("/cloud/printers", HTTP_GET, handleCloudPrinters);
 #if defined(BOARD_IS_WS_P4_7B)
-  server.on("/cloud/diagnostics", HTTP_GET, handleCloudDiagnostics);
+  onG("/cloud/diagnostics", HTTP_GET, handleCloudDiagnostics);
 #endif
 #if HAS_CLOUD_LOGIN
-  server.on("/cloud/login", HTTP_POST, handleCloudLoginStart);
-  server.on("/cloud/login/code", HTTP_POST, handleCloudLoginCode);
-  server.on("/cloud/login/status", HTTP_GET, handleCloudLoginStatus);
-  server.on("/cloud/login/selftest", HTTP_GET, handleCloudSelfTest);
+  onG("/cloud/login", HTTP_POST, handleCloudLoginStart);
+  onG("/cloud/login/code", HTTP_POST, handleCloudLoginCode);
+  onG("/cloud/login/status", HTTP_GET, handleCloudLoginStatus);
+  onG("/cloud/login/selftest", HTTP_GET, handleCloudSelfTest);
 #endif
-  server.on("/lan/scan", HTTP_POST, handleLanScan);
-  server.on("/lan/scan", HTTP_GET, handleLanScan);
-  server.on("/settings/export", HTTP_GET, handleSettingsExport);
-  server.on("/settings/import", HTTP_POST, handleSettingsImportFinish, handleSettingsImportUpload);
-  server.on("/ota/upload", HTTP_POST, handleOtaFinish, handleOtaUpload);
+  onG("/lan/scan", HTTP_POST, handleLanScan);
+  onG("/lan/scan", HTTP_GET, handleLanScan);
+  onG("/settings/export", HTTP_GET, handleSettingsExport);
+  onGU("/settings/import", HTTP_POST, handleSettingsImportFinish, handleSettingsImportUpload);
+  onGU("/ota/upload", HTTP_POST, handleOtaFinish, handleOtaUpload);
   // Deliberately outside ENABLE_OTA_AUTO: rolling back must work exactly on
   // the boards too constrained for the online-update path.
-  server.on("/ota/slots",    HTTP_GET,  handleOtaSlots);
-  server.on("/ota/rollback", HTTP_POST, handleOtaRollback);
+  onG("/ota/slots", HTTP_GET, handleOtaSlots);
+  onG("/ota/rollback", HTTP_POST, handleOtaRollback);
 #ifdef ENABLE_OTA_AUTO
-  server.on("/ota/auto",   HTTP_POST, handleOtaAuto);
-  server.on("/ota/status", HTTP_GET,  handleOtaStatus);
+  onG("/ota/auto", HTTP_POST, handleOtaAuto);
+  onG("/ota/status", HTTP_GET, handleOtaStatus);
 #endif
   server.onNotFound(handleNotFound);
-  const char* otaHeaders[] = {"X-MD5"};
-  server.collectHeaders(otaHeaders, 1);
+  const char* collected[] = {"X-MD5", "Cookie"};   // Authorization is always collected
+  server.collectHeaders(collected, 2);
   server.begin();
   Serial.println("Web server started on port 80");
 }

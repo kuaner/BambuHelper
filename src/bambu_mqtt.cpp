@@ -98,17 +98,36 @@ static bool isP2SSerial(const char* serial) {
   return serial && strncmp(serial, "22E", 3) == 0;
 }
 
+// H2S "093": single nozzle, so the extruder.info dual-nozzle detection misses it.
+static bool isH2SSerial(const char* serial) {
+  return serial && strncmp(serial, "093", 3) == 0;
+}
+
+// H3C "32X": single extruder, door in stat bit 23 (seen on fw 01.01.03.00).
+static bool isH3CSerial(const char* serial) {
+  return serial && strncmp(serial, "32X", 3) == 0;
+}
+
+// H2D "094", H2D Pro "239", H2C "31B", X2D "20P". Not the H3C / P3C: one extruder
+// that swaps hotends.
+bool isDualNozzleSerial(const char* serial) {
+  if (!serial) return false;
+  return strncmp(serial, "094", 3) == 0 || strncmp(serial, "239", 3) == 0 ||
+         strncmp(serial, "31B", 3) == 0 || strncmp(serial, "20P", 3) == 0;
+}
+
 // Printers that report the door sensor in home_flag bit 23 (per Bambu Lab wiki
-// + ha-bambulab convention): X1C "00M", X1E "03W".
-// H2 series and P2S use "stat" instead; P1/A1 have no door sensor.
+// + ha-bambulab convention): X1C "00M", X1 "00W", X1E "03W".
+// H2 series, P2S and H3C use "stat" instead; P1/A1 have no door sensor.
 static bool usesHomeFlagDoorSensor(const char* serial) {
   if (!serial) return false;
   return strncmp(serial, "00M", 3) == 0 ||   // X1C
+         strncmp(serial, "00W", 3) == 0 ||   // X1
          strncmp(serial, "03W", 3) == 0;     // X1E
 }
 
 static bool usesStatDoorSensor(bool dualNozzle, const char* serial) {
-  return dualNozzle || isP2SSerial(serial);
+  return dualNozzle || isP2SSerial(serial) || isH2SSerial(serial) || isH3CSerial(serial);
 }
 
 
@@ -652,7 +671,9 @@ static MqttConn* findConnBySerial(const char* serial, size_t serialLen) {
 // Fill one AmsTray from a tray JSON object (full-snapshot fields).
 // logIdx is only used for the color debug log.
 static void parseTrayFields(JsonObject tray, AmsTray& t, uint8_t logIdx) {
-  if (tray["tray_type"].is<const char*>()) {
+  t = AmsTray{};
+  t.remain = -1;
+  if (tray["tray_type"].is<const char*>() && tray["tray_type"].as<const char*>()[0]) {
     t.present = true;
     const char* colorStr = nullptr;
     if (tray["tray_color"].is<const char*>())
@@ -677,7 +698,8 @@ static void parseTrayFields(JsonObject tray, AmsTray& t, uint8_t logIdx) {
     else
       name = tray["tray_type"].as<const char*>();
     if (name) strlcpy(t.type, name, sizeof(t.type));
-    int8_t rawRemain = tray["remain"].is<int>() ? (int8_t)tray["remain"].as<int>() : -1;
+    uint8_t percent;
+    int rawRemain = readAmsId(tray["remain"], percent) && percent <= 100 ? percent : -1;
     // Treat remain=0 as "unknown" so the bar renders in the
     // filament color instead of pure track color. Many models
     // report 0 even on loaded RFID spools - X1C has no AMS
@@ -687,9 +709,14 @@ static void parseTrayFields(JsonObject tray, AmsTray& t, uint8_t logIdx) {
     // halt long before this matters cosmetically.
     if (rawRemain == 0) rawRemain = -1;
     t.remain = rawRemain;
+    // tray_weight is a string ("1000"); "0" on spools without RFID data.
+    double weight;
+    if (readAmsNumber(tray["tray_weight"], weight) && weight > 0 && weight < 10000)
+      t.weightG = static_cast<uint16_t>(weight);
   } else {
     t.present = false;
     t.type[0] = '\0';
+    t.weightG = 0;
   }
 }
 
@@ -697,18 +724,115 @@ static void parseTrayFields(JsonObject tray, AmsTray& t, uint8_t logIdx) {
 // Raw unit ids may be non-sequential (e.g. 128 for AMS HT).
 static uint8_t normalizeTrayIndex(const AmsState& ams,
                                   uint8_t rawUnitId, uint8_t trayInUnit) {
-  if (trayInUnit >= AMS_TRAYS_PER_UNIT) return 255;
   // Only the first AMS_TRAY_UNITS units own tray slots. A match past that has
   // unit-level data but no trays[] entry, so it must fall through to the
   // overflow capture rather than index off the end of the array.
   for (uint8_t i = 0; i < ams.unitCount && i < AMS_TRAY_UNITS; i++) {
-    if (ams.units[i].id == rawUnitId)
-      return i * AMS_TRAYS_PER_UNIT + trayInUnit;
+    const AmsUnit& u = ams.units[i];
+    if (u.id == rawUnitId && trayInUnit >= u.trayBase &&
+        trayInUnit - u.trayBase < AMS_TRAYS_PER_UNIT)
+      return i * AMS_TRAYS_PER_UNIT + (trayInUnit - u.trayBase);
   }
   // Fallback: AMS2 compat (rawId 0-3 == seqIdx)
-  if (rawUnitId < AMS_TRAY_UNITS)
+  if (!ams.unitCount && rawUnitId < AMS_TRAY_UNITS && trayInUnit < AMS_TRAYS_PER_UNIT)
     return rawUnitId * AMS_TRAYS_PER_UNIT + trayInUnit;
   return 255;
+}
+
+static bool amsHasSplitUnit(const AmsState& a) {
+  for (uint8_t i = 0; i < a.unitCount && i < AMS_MAX_UNITS; i++)
+    if (amsUnitIsSplit(a, i)) return true;
+  return false;
+}
+
+static void updateActiveTray(BambuState& s, JsonArray units, bool hasSnowData,
+                             uint8_t pendingSnowAmsId, uint8_t pendingSnowTrayIdx,
+                             bool hasExplicitTrayNow, uint8_t rawTrayNow) {
+  // --- activeTray normalization (after units are populated) ---
+  // Priority: snow (currently-feeding tray) > tray_now (logically loaded).
+  // During multi-color prints these diverge - snow follows feeder swaps,
+  // tray_now stays on the print's primary filament. Matches Bambu Handy /
+  // slicer behavior. When snow is absent, tray_now is the only signal.
+  //
+  // Sentinels (snow and tray_now both use):
+  //   255 = no active tray
+  //   254 = external spool
+  if (hasSnowData) {
+    if (pendingSnowAmsId == 254) {
+      s.ams.activeTray = 254;
+      MQTT_LOG("activeTray: snow external spool (amsId=254)");
+    } else if (pendingSnowAmsId == 255) {
+      s.ams.activeTray = 255;
+      MQTT_LOG("activeTray: snow reports no active tray");
+    } else if (pendingSnowAmsId >= 247 && amsHasSplitUnit(s.ams)) {
+      // 2.85 mm spool as a virtual slot (247-253), not decoded: show none
+      // rather than the tray that fed before it.
+      s.ams.activeTray = 255;
+    } else {
+      uint8_t normalized = normalizeTrayIndex(s.ams, pendingSnowAmsId, pendingSnowTrayIdx);
+      if (normalized != 255) {
+        s.ams.activeTray = normalized;
+        MQTT_LOG("activeTray: snow ams=%d tray=%d -> normalized=%d",
+                 pendingSnowAmsId, pendingSnowTrayIdx, s.ams.activeTray);
+      } else {
+        // Feeding unit doesn't fit in units[] (5+ AMS, e.g. a 2nd
+        // AMS HT on H2 series). Capture the tray straight from this
+        // message's unit list so the filament swatch stays correct
+        // even though the unit itself isn't displayed.
+        bool captured = false;
+        if (!units.isNull()) {
+          for (JsonObject unit : units) {
+            uint8_t uid;
+            if (!readAmsId(unit["id"], uid) || uid != pendingSnowAmsId) continue;
+            for (JsonObject tray : unit["tray"].as<JsonArray>()) {
+              uint8_t tid;
+              if (!readAmsId(tray["id"], tid) || tid != pendingSnowTrayIdx) continue;
+              parseTrayFields(tray, s.ams.ovTray, AMS_TRAY_OVERFLOW);
+              captured = true;
+              break;
+            }
+            break;
+          }
+        }
+        if (captured) {
+          s.ams.ovUnitId = pendingSnowAmsId;
+          s.ams.ovTrayId = pendingSnowTrayIdx;
+          s.ams.activeTray = AMS_TRAY_OVERFLOW;
+          MQTT_LOG("activeTray: snow ams=%d tray=%d -> overflow capture (%s)",
+                   pendingSnowAmsId, pendingSnowTrayIdx, s.ams.ovTray.type);
+        } else if (s.ams.activeTray == AMS_TRAY_OVERFLOW &&
+                   s.ams.ovUnitId == pendingSnowAmsId &&
+                   s.ams.ovTrayId == pendingSnowTrayIdx) {
+          // Partial update without tray data - cached overflow tray
+          // still matches the feeding tray, keep it.
+        } else {
+          MQTT_LOG("activeTray: snow ams=%d tray=%d unresolved - keeping cached=%d",
+                   pendingSnowAmsId, pendingSnowTrayIdx, s.ams.activeTray);
+        }
+      }
+    }
+  } else if (hasExplicitTrayNow && !s.dualNozzle) {
+    // Dual nozzle (H2C/H2D): tray_now is unreliable - it can report
+    // tray 0 while an AMS HT is feeding (seen on H2C with 5 units).
+    // snow is the only trustworthy source there, so never fall back.
+    if (rawTrayNow == 254) {
+      s.ams.activeTray = 254;  // external spool sentinel
+    } else if (rawTrayNow == 255) {
+      s.ams.activeTray = 255;  // explicit "no active tray" from printer
+    } else {
+      uint8_t rawUnit = rawTrayNow / AMS_TRAYS_PER_UNIT;
+      uint8_t rawTray = rawTrayNow % AMS_TRAYS_PER_UNIT;
+      uint8_t normalized = normalizeTrayIndex(s.ams, rawUnit, rawTray);
+      if (normalized != 255) {
+        s.ams.activeTray = normalized;
+      } else {
+        MQTT_LOG("activeTray: tray_now=%d unresolved - keeping cached=%d",
+                 rawTrayNow, s.ams.activeTray);
+      }
+    }
+    MQTT_LOG("activeTray: tray_now=%d -> normalized=%d", rawTrayNow, s.ams.activeTray);
+  }
+
 }
 
 #if HAS_HMS_UI
@@ -827,6 +951,7 @@ static bool parseMqttPayload(byte* payload, unsigned int length, BambuState& s,
   pf["device"]["nozzle"]["info"][0]["diameter"] = true;
   pf["device"]["nozzle"]["info"][0]["type"] = true;
 #endif
+  pf["msg"] = true;       // 0 = full push_status, 1 = delta
   pf["stat"] = true;       // H2/P2S door sensor (hex string, bit 0x00800000 = door open)
   pf["home_flag"] = true;  // X1 series door sensor (int, bit 23 = door open)
   pf["lights_report"][0]["node"] = true;  // chamber_light on/off/flashing state
@@ -848,6 +973,7 @@ static bool parseMqttPayload(byte* payload, unsigned int length, BambuState& s,
     return sawHmsArray;
   }
 
+  JsonObject print = doc["print"];
   // Deferred activeTray sources (resolved after AMS unit loop)
   uint8_t pendingSnowAmsId = 255;   // raw AMS unit id from snow
   uint8_t pendingSnowTrayIdx = 0;
@@ -913,8 +1039,9 @@ static bool parseMqttPayload(byte* payload, unsigned int length, BambuState& s,
 
             if (entry["snow"].is<unsigned int>()) {
               uint32_t snow = entry["snow"].as<unsigned int>();
-              uint8_t amsIdx  = snow >> 8;
-              uint8_t trayIdx = snow & 0x03;
+              // unit << 8 | tray, both whole bytes (AMS 3H has nine trays).
+              uint8_t amsIdx  = (snow == 0xFF) ? 255 : (uint8_t)(snow >> 8);
+              uint8_t trayIdx = snow & 0xFF;
               MQTT_LOG("nozzle[%d] snow=%u -> ams=%d tray=%d", id, snow, amsIdx, trayIdx);
               pendingSnowAmsId = amsIdx;
               pendingSnowTrayIdx = trayIdx;
@@ -937,7 +1064,7 @@ static bool parseMqttPayload(byte* payload, unsigned int length, BambuState& s,
 
   // AMS module self-report (info.module[]): "name" is "ams/0" | "ams_f1/0" |
   // "n3f/0" | "n3s/0" - the only definitive per-unit model id. Kept keyed by
-  // module index; the display layer matches units to models in order.
+  // the raw module id; array order may change between reports.
   {
     const char* modPos = (const char*)memmem(payload, length, "\"module\":", 9);
     if (modPos) {
@@ -991,6 +1118,7 @@ static bool parseMqttPayload(byte* payload, unsigned int length, BambuState& s,
   }
 
   // AMS data: parse from raw payload (deeply nested, same approach as extruder)
+  bool snowApplied = false;
   // Search for "ams":{ (outer object, not "ams":[ which is the inner array)
   {
     const char* search = (const char*)payload;
@@ -1024,16 +1152,6 @@ static bool parseMqttPayload(byte* payload, unsigned int length, BambuState& s,
           s.ams.present = true;
           JsonArray units = amsDoc["ams"];
           bool hasUnitsArray = amsDoc["ams"].is<JsonArray>();
-          bool hasTraySnapshot = false;
-          if (hasUnitsArray) {
-            for (JsonObject unit : units) {
-              if (unit["tray"].is<JsonArray>()) {
-                hasTraySnapshot = true;
-                break;
-              }
-            }
-          }
-
           // tray_now is parsed regardless of nozzle count - used as a fallback
           // when snow is absent. Snow (extruder.info[].snow) takes priority in
           // the activeTray block below since it tracks the currently-feeding
@@ -1041,130 +1159,34 @@ static bool parseMqttPayload(byte* payload, unsigned int length, BambuState& s,
           uint8_t rawTrayNow = 255;
           bool hasExplicitTrayNow = readAmsId(amsDoc["tray_now"], rawTrayNow);
 
+          const bool fullAmsReport = print["msg"].is<int>() ? print["msg"].as<int>() == 0
+              : completeAmsInventory(s.ams, units);
           if (hasUnitsArray) {
             // --- Pass 1: unit-level data (only when the unit list is present) ---
             // Some AMS messages carry tray_now/vt_tray without the nested unit
             // list. Treat those as partial updates; clearing unitCount there
             // makes the landscape AMS column briefly collapse to the 0-AMS layout.
-            mergeAmsUnits(s.ams, units, hasTraySnapshot);
+            mergeAmsUnits(s.ams, units, fullAmsReport);
             if (s.ams.unitCount > 0) s.lastUpdate = reportMs;
-          }
 
-          // --- Pass 2: tray-level data (only full snapshots) ---
-          if (hasTraySnapshot) {
-            memset(s.ams.trays, 0, sizeof(s.ams.trays));
-            for (auto& t : s.ams.trays) t.remain = -1;
-
-            // Reset external spool - re-populated if vt_tray present in this message
-            s.ams.vtPresent = false;
-            s.ams.vtType[0] = '\0';
-            s.ams.vtColorRgb565 = 0;
-
+            // Tray lists can be sparse. Update only the physical slots reported.
             for (JsonObject unit : units) {
               uint8_t uid;
               if (!readAmsId(unit["id"], uid)) continue;
-              const int seq = findAmsUnit(s.ams, uid);
-              if (seq < 0 || seq >= AMS_TRAY_UNITS) continue;
-              const uint8_t seqIdx = static_cast<uint8_t>(seq);
-
-              JsonArray trays = unit["tray"];
-              uint8_t parsedTrays = 0;
-              for (JsonObject tray : trays) {
+              for (JsonObject tray : unit["tray"].as<JsonArray>()) {
                 uint8_t tid;
                 if (!readAmsId(tray["id"], tid)) continue;
-                if (tid >= AMS_TRAYS_PER_UNIT) continue;
-
-                uint8_t idx = seqIdx * AMS_TRAYS_PER_UNIT + tid;
+                const int group = findAmsUnit(s.ams, uid, tid / AMS_TRAYS_PER_UNIT * AMS_TRAYS_PER_UNIT);
+                if (group < 0 || group >= AMS_TRAY_UNITS) continue;
+                const uint8_t idx = group * AMS_TRAYS_PER_UNIT + tid % AMS_TRAYS_PER_UNIT;
                 parseTrayFields(tray, s.ams.trays[idx], idx);
-                parsedTrays++;
               }
-              s.ams.units[seqIdx].trayCount = parsedTrays;
             }
-          } else if (hasUnitsArray) {
-            MQTT_LOG("AMS partial update - unit data refreshed, keeping cached trays");
           }
 
-          // --- activeTray normalization (after units are populated) ---
-          // Priority: snow (currently-feeding tray) > tray_now (logically loaded).
-          // During multi-color prints these diverge - snow follows feeder swaps,
-          // tray_now stays on the print's primary filament. Matches Bambu Handy /
-          // slicer behavior. When snow is absent, tray_now is the only signal.
-          //
-          // Sentinels (snow and tray_now both use):
-          //   255 = no active tray
-          //   254 = external spool
-          if (hasSnowData) {
-            if (pendingSnowAmsId == 254) {
-              s.ams.activeTray = 254;
-              MQTT_LOG("activeTray: snow external spool (amsId=254)");
-            } else if (pendingSnowAmsId == 255) {
-              s.ams.activeTray = 255;
-              MQTT_LOG("activeTray: snow reports no active tray");
-            } else {
-              uint8_t normalized = normalizeTrayIndex(s.ams, pendingSnowAmsId, pendingSnowTrayIdx);
-              if (normalized != 255) {
-                s.ams.activeTray = normalized;
-                MQTT_LOG("activeTray: snow ams=%d tray=%d -> normalized=%d",
-                         pendingSnowAmsId, pendingSnowTrayIdx, s.ams.activeTray);
-              } else {
-                // Feeding unit doesn't fit in units[] (5+ AMS, e.g. a 2nd
-                // AMS HT on H2 series). Capture the tray straight from this
-                // message's unit list so the filament swatch stays correct
-                // even though the unit itself isn't displayed.
-                bool captured = false;
-                if (hasTraySnapshot) {
-                  for (JsonObject unit : units) {
-                    if (!unit["id"].is<const char*>()) continue;
-                    if ((uint8_t)atoi(unit["id"].as<const char*>()) != pendingSnowAmsId) continue;
-                    for (JsonObject tray : unit["tray"].as<JsonArray>()) {
-                      if (!tray["id"].is<const char*>()) continue;
-                      if ((uint8_t)atoi(tray["id"].as<const char*>()) != pendingSnowTrayIdx) continue;
-                      parseTrayFields(tray, s.ams.ovTray, AMS_TRAY_OVERFLOW);
-                      captured = true;
-                      break;
-                    }
-                    break;
-                  }
-                }
-                if (captured) {
-                  s.ams.ovUnitId = pendingSnowAmsId;
-                  s.ams.ovTrayId = pendingSnowTrayIdx;
-                  s.ams.activeTray = AMS_TRAY_OVERFLOW;
-                  MQTT_LOG("activeTray: snow ams=%d tray=%d -> overflow capture (%s)",
-                           pendingSnowAmsId, pendingSnowTrayIdx, s.ams.ovTray.type);
-                } else if (s.ams.activeTray == AMS_TRAY_OVERFLOW &&
-                           s.ams.ovUnitId == pendingSnowAmsId &&
-                           s.ams.ovTrayId == pendingSnowTrayIdx) {
-                  // Partial update without tray data - cached overflow tray
-                  // still matches the feeding tray, keep it.
-                } else {
-                  MQTT_LOG("activeTray: snow ams=%d tray=%d unresolved - keeping cached=%d",
-                           pendingSnowAmsId, pendingSnowTrayIdx, s.ams.activeTray);
-                }
-              }
-            }
-          } else if (hasExplicitTrayNow && !s.dualNozzle) {
-            // Dual nozzle (H2C/H2D): tray_now is unreliable - it can report
-            // tray 0 while an AMS HT is feeding (seen on H2C with 5 units).
-            // snow is the only trustworthy source there, so never fall back.
-            if (rawTrayNow == 254) {
-              s.ams.activeTray = 254;  // external spool sentinel
-            } else if (rawTrayNow == 255) {
-              s.ams.activeTray = 255;  // explicit "no active tray" from printer
-            } else {
-              uint8_t rawUnit = rawTrayNow / AMS_TRAYS_PER_UNIT;
-              uint8_t rawTray = rawTrayNow % AMS_TRAYS_PER_UNIT;
-              uint8_t normalized = normalizeTrayIndex(s.ams, rawUnit, rawTray);
-              if (normalized != 255) {
-                s.ams.activeTray = normalized;
-              } else {
-                MQTT_LOG("activeTray: tray_now=%d unresolved - keeping cached=%d",
-                         rawTrayNow, s.ams.activeTray);
-              }
-            }
-            MQTT_LOG("activeTray: tray_now=%d -> normalized=%d", rawTrayNow, s.ams.activeTray);
-          }
-
+          updateActiveTray(s, units, hasSnowData, pendingSnowAmsId, pendingSnowTrayIdx,
+                           hasExplicitTrayNow, rawTrayNow);
+          snowApplied = hasSnowData;
           MQTT_LOG("AMS: %d units (%d with trays), active tray=%d, drying=%s",
                    s.ams.unitCount, s.ams.trayUnitCount, s.ams.activeTray,
                    s.ams.anyDrying ? "YES" : "no");
@@ -1172,6 +1194,9 @@ static bool parseMqttPayload(byte* payload, unsigned int length, BambuState& s,
       }
     }
   }
+
+  if (hasSnowData && !snowApplied)
+    updateActiveTray(s, JsonArray(), true, pendingSnowAmsId, pendingSnowTrayIdx, false, 255);
 
   // External spool (vt_tray)
   {
@@ -1182,7 +1207,10 @@ static bool parseMqttPayload(byte* payload, unsigned int length, BambuState& s,
       if (v < payloadEnd && *v == '{') {
         JsonDocument vtDoc(p4JsonAllocator());
         if (!deserializeJson(vtDoc, v, (size_t)(payloadEnd - v))) {
-          if (vtDoc["tray_type"].is<const char*>()) {
+          s.ams.vtPresent = false;
+          s.ams.vtType[0] = 0;
+          s.ams.vtColorRgb565 = 0;
+          if (vtDoc["tray_type"].is<const char*>() && vtDoc["tray_type"].as<const char*>()[0]) {
             s.ams.vtPresent = true;
             const char* vtColorStr = nullptr;
             if (vtDoc["tray_color"].is<const char*>())
@@ -1208,7 +1236,6 @@ static bool parseMqttPayload(byte* payload, unsigned int length, BambuState& s,
     }
   }
 
-  JsonObject print = doc["print"];
   if (print.isNull()) {
     s.lastUpdate = reportMs;  // message arrived, but no print data
     return sawHmsArray;
@@ -1568,8 +1595,12 @@ static bool parseMqttPayload(byte* payload, unsigned int length, BambuState& s,
   // (forces users to switch to the Exhaust gauge), or auto-rename the gauge
   // label. Left as-is for now to avoid breaking existing user configs on the
   // pre-airduct fleet (X1C / P-series / A-series) where Chamber Fan is genuine.
+  // H3C has a real chamber fan (airduct func 10): it owns chamberFanPct once seen.
+  const bool chamberFromAirduct = (s.airductFuncs & (1u << 10)) != 0;
   oldVal = parseFan(print["big_fan2_speed"]);
-  if (gearPresent) {
+  if (chamberFromAirduct) {
+    if (gearPresent || oldVal >= 0) corePrintData = true;
+  } else if (gearPresent) {
     corePrintData = true; s.chamberFanPct = pwmToPct((uint8_t)((gear >> 16) & 0xFF));
 #if defined(BOARD_IS_WS_P4_7B)
     s.p4Known |= P4_CHAMBER_FAN;
@@ -1595,9 +1626,10 @@ static bool parseMqttPayload(byte* payload, unsigned int length, BambuState& s,
   //   func=2 -> Exhaust fan       (both H2C + X2D)
   //   func=4 -> Chamber/aux (H2C, unconfirmed - rests at 0 idle)
   //   func=5 -> Left aux fan      (X2D dual-aux)
-  //   func=6 -> Right aux fan     (X2D dual-aux)
+  //   func=6 -> Right aux fan     (X2D + H3C dual-aux)
+  //   func=10 -> Chamber circulation fan (H3C, part id 240)
   // func=1 and func=5 both feed auxFanPct - they're the "primary" aux on each
-  // model. When func=6 is also present (X2D), the GAUGE_AUX_FAN label switches
+  // model. When func=6 is also present (X2D/H3C), the GAUGE_AUX_FAN label switches
   // to "L.Aux" to disambiguate from GAUGE_AUX_FAN_RIGHT.
   // Parsed via memmem scan because the ArduinoJson filter strips device.* by
   // depth (same pattern as ams/extruder/ctc above).
@@ -1632,6 +1664,7 @@ static bool parseMqttPayload(byte* payload, unsigned int length, BambuState& s,
                   case 2: s.exhaustFanPct  = pct; corePrintData = true; break;
                   case 5: s.auxFanPct      = pct; corePrintData = true; break;  // X2D left aux
                   case 6: s.auxFanRightPct = pct; corePrintData = true; break;
+                  case 10: s.chamberFanPct = pct; corePrintData = true; break;  // H3C
                   default: break;
                 }
               }
@@ -1643,6 +1676,7 @@ static bool parseMqttPayload(byte* payload, unsigned int length, BambuState& s,
   }
 
 #if defined(BOARD_IS_WS_P4_7B)
+  if (s.airductFuncs & (1u << 10)) s.p4Known |= P4_CHAMBER_FAN;
   if (s.airductFuncs & 1u) s.p4Known |= P4_PART_FAN;
   mergeP4NozzleMetadata(print, s);
   if (s.airductFuncs & ((1u << 1) | (1u << 5))) s.p4Known |= P4_AUX_FAN;
@@ -1702,7 +1736,7 @@ static bool parseMqttPayload(byte* payload, unsigned int length, BambuState& s,
     s.speedLevel = print["spd_lvl"].as<int>();
 
   // Door sensor: model-specific field and bit layout.
-  //   - H2D/H2C (dualNozzle) and P2S ("22E"): "stat" hex string, bit
+  //   - H2D/H2C (dualNozzle), H2S ("093") and P2S ("22E"): "stat" hex string, bit
   //     0x00800000 = door open.
   //     H2C sends 9+ hex digits (>32 bit), must use strtoull.
   //     Note: X1C also sends "stat" but with different semantics (bit 23 is
@@ -1714,7 +1748,7 @@ static bool parseMqttPayload(byte* payload, unsigned int length, BambuState& s,
     uint64_t statVal = strtoull(print["stat"].as<const char*>(), nullptr, 16);
     bool wasOpen = s.doorOpen;
     s.doorOpen = (statVal & 0x00800000ULL) != 0;
-    const char* source = s.dualNozzle ? "H2 stat" : "P2S stat";
+    const char* source = isP2SSerial(serial) ? "P2S stat" : isH3CSerial(serial) ? "H3C stat" : "H2 stat";
     if (!s.doorSensorPresent) {
       s.doorSensorPresent = true;
       MQTT_LOG("door sensor detected (%s=0x%llX, door=%s)", source, statVal, s.doorOpen ? "OPEN" : "CLOSED");
@@ -1784,7 +1818,7 @@ static bool parseMqttPayload(byte* payload, unsigned int length, BambuState& s,
       // The mute list is deliberately not severity-gated: it names two specific
       // codes, and a named code is a decision, not a guess about a snapshot.
       const uint8_t sev = hmsSeverityOf(code);
-      const bool undescribed = (sev != 1) && !hmsIsDescribed(attr, code);
+      const bool undescribed = (sev != 1) && !hmsIsDescribed(serial, attr, code);
       // Muting the door needs the door indicator to actually exist on this
       // printer. doorOpen/doorSensorPresent come only from the `stat` bit and
       // home_flag bit 23, never from HMS, so on a printer that reports an open

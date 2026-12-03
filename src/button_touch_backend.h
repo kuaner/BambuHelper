@@ -12,8 +12,8 @@
 // At most one EXPLICIT driver may be selected. Zero is valid (no-touch boards -
 // esp32s3, esp32c3, the round/DIY envs). More than one is a build error.
 #if (defined(USE_XPT2046) + defined(USE_CST816) + defined(USE_CST328) \
-     + defined(USE_FT5X06) + defined(USE_FT6336) + defined(USE_AXS_TOUCH) \
-     + defined(USE_GT911)) > 1
+     + defined(USE_FT5X06) + defined(USE_FT6336) + defined(USE_AXS_TOUCH) + defined(USE_ST77922_TOUCH) \
+     + defined(USE_GT911) + defined(USE_CST92XX)) > 1
 #error "button_touch: more than one explicit touch driver (USE_*) selected"
 #endif
 
@@ -33,6 +33,8 @@ enum class TouchEvent : uint8_t {
 struct TouchPoll {
   TouchEvent ev;
   bool isDown;  // meaningful for level backends (ev == None); raw finger-down
+  bool hasXY;   // x/y valid: finger down and the backend reports coordinates
+  int16_t x, y; // raw controller coordinates (controller's own frame)
 };
 
 // Bring up the touch bus/pins + first probe (all logging inside). Called from

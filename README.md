@@ -14,12 +14,12 @@
 
 - **打印概览**：任务名称、大号进度、渐变进度条与移动高光、预计剩余时间、完成时间和当前层数。
 - **打印参数**：左右喷嘴、热床和腔体温度，网络、速度、喷嘴规格与三路风扇状态。
-- **AMS / 耗材**：四料槽一页，显示耗材颜色、类型、装载状态、余量、温湿度和正在使用的料槽；支持 AMS、AMS HT 和外挂耗材。
+- **AMS / 耗材**：四料槽一页，显示耗材颜色、类型、装载状态、余量、温湿度和正在使用的料槽。支持 AMS、AMS HT、AMS 3H（九槽）、AMS 3P（七槽）和外挂耗材。网页可开启克数估算，有线盘重量和余量时显示克数。
 - **机型图 / 实景切换**：点击或左右滑动左侧图片区切换；图片框、圆点和下方信息保持固定位置。
 - **详情页**：右上角 info 进入任务、耗材、设备、提醒四页；顶部箭头返回。提醒页可上下滑动，详情 60 秒无操作自动返回。
-- **AMS 翻页**：默认跟随正在使用的 AMS；点击标题箭头或在右侧耗材区左右滑动后，保持用户选中的页面。
+- **AMS 翻页**：点击耗材区进入当前页的耗材详情。默认跟随正在使用的 AMS；点击标题箭头或在右侧耗材区左右滑动后，保持用户选中的页面。
 - **多台打印机**：点击首页顶部名称区域切换，支持最多两台同时连接的打印机。
-- **看板设置**：齿轮页显示本机配置网址和二维码；网页可修改 Wi-Fi、打印机、显示、亮度及通知设置。
+- **看板设置**：齿轮页显示本机配置网址和二维码；网页可修改 Wi-Fi、打印机、显示、亮度及通知设置。Wi-Fi & System 的 Security 可开启自设 PIN 或屏幕一次性 PIN，默认关闭。局域网的 `/status` 保留给只读集成，摄像头配置、诊断、截图和 OTA 需要登录。
 
 没有上报的温度、料槽余量等数据显示为未知，不会把真实 `0` 当成缺省值。AMS 没有数据时，
 提示在整个耗材区域内居中显示。
@@ -101,8 +101,8 @@ Arduino-ESP32 `3.3.11`，先确认芯片版本再选环境。
 
 | 芯片 / 功能 | PlatformIO 环境 | 当前源码的镜像文件名 |
 | --- | --- | --- |
-| Rev1.3 / pre-v3，云端实景 | `ws_p4_lcd_7b_rev1_camera` | `BambuHelper-ws_p4_lcd_7b_rev1_camera-v4.0.5-*.bin` |
-| Rev3.1+，云端实景 | `ws_p4_lcd_7b_camera` | `BambuHelper-ws_p4_lcd_7b_camera-v4.0.5-*.bin` |
+| Rev1.3 / pre-v3，云端实景 | `ws_p4_lcd_7b_rev1_camera` | `BambuHelper-ws_p4_lcd_7b_rev1_camera-v4.1.0-*.bin` |
+| Rev3.1+，云端实景 | `ws_p4_lcd_7b_camera` | `BambuHelper-ws_p4_lcd_7b_camera-v4.1.0-*.bin` |
 
 正式发布时，在 `main` 更新 `FW_VERSION` 后推送同名 `vX.Y.Z` tag。GitHub Actions 会自动编译两种芯片版本，生成 Full / OTA 与 SHA256 校验文件，并创建 GitHub Release；无需手动上传固件。
 
@@ -131,6 +131,8 @@ cmake --build .cache/p4-preview-build -j 4
 .cache/p4-preview-build/p4_preview .cache/p4-preview
 ```
 
+HMS 提醒按当前打印机的机型筛选和查找说明。X2D 会滤掉换料阻力的常驻提示，X1 Carbon 保留同一码。
+
 设备网页提供只读诊断：`/status`、`/debug`、`/camera/status`，以及按需生成一帧的
 `/screen.bmp?scale=1`。桌面预览使用合成数据；`docs/images/` 中的看板图来自真实设备截图。
 
@@ -143,6 +145,7 @@ Rev1.3 已实测 USB 刷入、Wi-Fi、中国区 MQTT、触控、AMS、云端实�
 项目最初基于 [Keralots/BambuHelper](https://github.com/Keralots/BambuHelper)，当前分支的
 P4 看板、云端实景与运行时架构独立维护。界面构图参考所有者认可的 BambuDroid 设计。
 
+上游 BambuHelper 代码的 MIT 声明见 [LICENSE](LICENSE)。
 Bambu Studio 打印机图片及 `lib/BambuTUTK` 传输模块使用 AGPL-3.0；包含该模块的固件
 须遵守对应许可。Noto Sans SC 字体使用 SIL OFL，耗材图形保留 ISC 许可。来源与完整声明见
 [assets/p4/NOTICE.md](assets/p4/NOTICE.md)、[lib/BambuTUTK/NOTICE.md](lib/BambuTUTK/NOTICE.md)

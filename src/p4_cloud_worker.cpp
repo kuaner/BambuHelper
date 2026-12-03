@@ -5,6 +5,7 @@
 #include "cloud_login.h"
 #include "bambu_cloud.h"
 #include "settings.h"
+#include "portal_auth.h"
 #include "p4_runtime.h"
 #include "p4_storage_commit.h"
 #include "p4_factory_reset.h"
@@ -44,7 +45,7 @@ struct CameraPublication { char auth[authCapacity]{}; bool enabled = false, auto
 struct StorageUsage { uint16_t used = 0, free = 0, total = 0; };
 struct SlotNoteRequest { uint32_t sequence = 0; char label[16]{}; };
 struct SlotNoteResult { uint32_t sequence = 0; bool found = false; char text[48]{}; };
-enum class StorageKind : uint8_t { Settings, Token, CameraAuth, CameraDelete, CameraAuto, FactoryReset };
+enum class StorageKind : uint8_t { Settings, Token, PortalAuth, CameraAuth, CameraDelete, CameraAuto, FactoryReset };
 struct StorageRequest {
   uint32_t ticket = 0;
   StorageKind kind = StorageKind::Settings;
@@ -64,6 +65,7 @@ QueueHandle_t slotNoteReplies = nullptr;
 SpscLatest<Status>* statuses = nullptr;
 QueueHandle_t storageRequests = nullptr;
 QueueHandle_t storageResults = nullptr;
+QueueHandle_t portalWriteReply = nullptr;
 SpscLatest<CameraPublication>* cameraPublication = nullptr;
 SpscLatest<StorageUsage> storageUsage;
 std::atomic<bool> started{false}, networkBusy{false};
@@ -132,6 +134,7 @@ void resetCloudWorkers() {
   freeQueue(slotNoteReplies);
   freeQueue(storageRequests);
   freeQueue(storageResults);
+  freeQueue(portalWriteReply);
   SpscLatest<Status>::destroyExternal(statuses); statuses = nullptr;
   SpscLatest<CameraPublication>::destroyExternal(cameraPublication); cameraPublication = nullptr;
   auto freeBuffer = [](auto*& buffer) {
@@ -417,7 +420,7 @@ __attribute__((noinline)) bool executeFactoryResetStorage() {
     [&] {
       P4UiSettings& defaults = *userIdScratch;
       defaults = previous;
-      return p4ResetSettings(defaults) && clearCloudToken();
+      return p4ResetSettings(defaults) && clearCloudToken() && portalAuthFactoryReset();
     },
     [&] {
       P4UiSettings& restoring = *userIdScratch;
@@ -491,6 +494,13 @@ __attribute__((noinline)) void executeStorage(const StorageRequest& request) {
     case StorageKind::Token:
       stored = executeTokenStorage(request);
       break;
+    case StorageKind::PortalAuth: {
+      PortalAuthRecord record;
+      memcpy(&record, request.payload, sizeof(record));
+      stored = portalAuthWriteRecord(record);
+      xQueueSend(portalWriteReply, &stored, 0);
+      break;
+    }
     case StorageKind::CameraAuth:
       stored = executeCameraAuthStorage(request);
       break;
@@ -661,6 +671,19 @@ bool p4CloudSaveSettings(const P4UiSettings& base, const P4UiSettings& edited,
   return postBuiltStorage(StorageKind::Settings, nullptr, &base, &edited, false,
                           ticket, restartDelayMs);
 }
+bool p4CloudSavePortalAuth(const PortalAuthRecord& record) {
+  // The web task is the only caller. It serializes PIN/session mutations and
+  // waits for this exact NVS result before granting access or returning 200.
+  static_assert(sizeof(record) <= sizeof(StorageRequest::payload));
+  if (!started.load(std::memory_order_acquire) || !requestBuildScratch) return false;
+  auto& request = *requestBuildScratch;
+  request.kind = StorageKind::PortalAuth;
+  request.ticket = 0;
+  memcpy(request.payload, &record, sizeof(record));
+  bool stored = false;
+  return postStorage(request) && xQueueReceive(portalWriteReply, &stored, portMAX_DELAY) == pdPASS && stored;
+}
+
 bool p4CloudSaveToken(const char* token) {
   if (!token || !token[0] || strlen(token) >= CLOUD_TOKEN_MAX) return false;
   const uint32_t ticket = p4WebArmRestart();
@@ -786,6 +809,7 @@ void p4CloudWorkerStart() {
   // enrichment yields to these requests rather than having its own queue.
   storageRequests = xQueueCreateWithCaps(6, sizeof(StorageRequest), MALLOC_CAP_SPIRAM);
   storageResults = xQueueCreate(4, sizeof(StorageResult));
+  portalWriteReply = xQueueCreate(1, sizeof(bool));
   cameraPublication = SpscLatest<CameraPublication>::createExternal();
   status = static_cast<Status*>(heap_caps_calloc(1, sizeof(Status), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   if (status) new (status) Status;
@@ -804,7 +828,7 @@ void p4CloudWorkerStart() {
   httpRequestScratch = static_cast<Request*>(heap_caps_calloc(1, sizeof(Request), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   if (!networkRequests || !slotNoteQueue || !slotNoteReplies ||
       !statuses || !status || !credentials || !cameraAuth || !cameraRestoreAuth ||
-      !storageRequests || !storageResults || !cameraPublication ||
+      !storageRequests || !storageResults || !portalWriteReply || !cameraPublication ||
       !settingsScratch || !storageScratch || !networkScratch || !userIdScratch ||
       !requestBuildScratch || !readbackScratch || !publishedSettings ||
       !httpStatusScratch || !httpRequestScratch) {

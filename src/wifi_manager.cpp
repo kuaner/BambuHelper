@@ -173,10 +173,15 @@ static void diagnoseStaFailure() {
   fi.reason = staLastReason;
 
   WiFi.mode(WIFI_STA);
-  WiFi.scanNetworks(true, true);
+  // Set a bounded scan window before AP fallback. Core 2.x derives its
+  // timeout from dwell time; the P4 core 3.x has a separate timeout.
+#if defined(BOARD_IS_WS_P4_7B)
+  WiFi.setScanTimeout(10000);
+#endif
+  WiFi.scanNetworks(true, true, false, 500);
   int n;
   unsigned long t0 = millis();
-  while ((n = WiFi.scanComplete()) == WIFI_SCAN_RUNNING && millis() - t0 < 10000) {
+  while ((n = WiFi.scanComplete()) == WIFI_SCAN_RUNNING && millis() - t0 < 12000) {
 #if defined(BOARD_IS_WS_P4_7B)
     vTaskDelay(pdMS_TO_TICKS(50));
 #else

@@ -134,7 +134,7 @@ scanWifi();
 //    Printer:  pname, ip, serial, code, connmode, region, cl_token, cl_serial,
 //              cl_pname, dualp, gs0..gs5, lx0..lx1, px0..px2, is0..is1, amsv
 //    Display:  bright, nighten, nstart, nend, nbright, ssbright, keepon, afterprint,
-//              fmins, afterfin, dack, fintm, kps, pong, abar, slbl, timem, fanmp, hidelp, invcol,
+//              fmins, afterfin, dack, fintm, kps, pong, abar, slbl, timem, fanmp, hidelp, amsg, invcol,
 //              cydcls, cyd32e, rskin, card, cleft, cbot, cready, rotation, tz, use24h, datefmt, clk_time, clk_date,
 //              clk_size, clk_dsize, clk_hidedate, noz_max, bed_max, cht_max, pwr_max,
 //              gsmooth, warn_thr, warn_clr,
@@ -611,6 +611,7 @@ R"rawliteral(
       <label for="hidelp">Hide layer/power line in status bar</label>
     </label>
     <div class="help-text" style="padding-left:28px" data-gauges-only>Frees width for the filament name. Use when you already show layer count and/or power as gauges. Applies to the print screen only (not the finish summary).</div>
+%AMSG_ROW%
 %AMST_ROW%
   </div>
 
@@ -866,7 +867,7 @@ R"rawliteral(
         <div class="gauge-color-row"><span class="name">Bed</span><div class="alv"><span>Arc</span><input type="color" id="bed_a" value="%BED_A%"></div><div class="alv"><span>Label</span><input type="color" id="bed_l" value="%BED_L%"></div><div class="alv"><span>Value</span><input type="color" id="bed_v" value="%BED_V%"></div><input type="text" class="lbl" id="bed_lbl" maxlength="12" value="%BED_LBL%" placeholder="Bed"></div>
         <div class="gauge-color-row"><span class="name">Part Fan</span><div class="alv"><span>Arc</span><input type="color" id="pfn_a" value="%PFN_A%"></div><div class="alv"><span>Label</span><input type="color" id="pfn_l" value="%PFN_L%"></div><div class="alv"><span>Value</span><input type="color" id="pfn_v" value="%PFN_V%"></div><input type="text" class="lbl" id="pfn_lbl" maxlength="12" value="%PFN_LBL%" placeholder="Part"></div>
         <div class="gauge-color-row"><span class="name">Aux Fan</span><div class="alv"><span>Arc</span><input type="color" id="afn_a" value="%AFN_A%"></div><div class="alv"><span>Label</span><input type="color" id="afn_l" value="%AFN_L%"></div><div class="alv"><span>Value</span><input type="color" id="afn_v" value="%AFN_V%"></div><input type="text" class="lbl" id="afn_lbl" maxlength="12" value="%AFN_LBL%" placeholder="Aux"></div>
-        <div class="gauge-color-row gauge-x2d"><span class="name">Aux Fan Right (X2D)</span><div class="alv"><span>Arc</span><input type="color" id="afr_a" value="%AFR_A%"></div><div class="alv"><span>Label</span><input type="color" id="afr_l" value="%AFR_L%"></div><div class="alv"><span>Value</span><input type="color" id="afr_v" value="%AFR_V%"></div><input type="text" class="lbl" id="afr_lbl" maxlength="12" value="%AFR_LBL%" placeholder="R.Aux"></div>
+        <div class="gauge-color-row gauge-x2d"><span class="name">Aux Fan Right</span><div class="alv"><span>Arc</span><input type="color" id="afr_a" value="%AFR_A%"></div><div class="alv"><span>Label</span><input type="color" id="afr_l" value="%AFR_L%"></div><div class="alv"><span>Value</span><input type="color" id="afr_v" value="%AFR_V%"></div><input type="text" class="lbl" id="afr_lbl" maxlength="12" value="%AFR_LBL%" placeholder="R.Aux"></div>
         <div class="gauge-color-row"><span class="name">Chamber Fan</span><div class="alv"><span>Arc</span><input type="color" id="cfn_a" value="%CFN_A%"></div><div class="alv"><span>Label</span><input type="color" id="cfn_l" value="%CFN_L%"></div><div class="alv"><span>Value</span><input type="color" id="cfn_v" value="%CFN_V%"></div><input type="text" class="lbl" id="cfn_lbl" maxlength="12" value="%CFN_LBL%" placeholder="Chamber"></div>
         <div class="gauge-color-row"><span class="name">Exhaust Fan</span><div class="alv"><span>Arc</span><input type="color" id="exh_a" value="%EXH_A%"></div><div class="alv"><span>Label</span><input type="color" id="exh_l" value="%EXH_L%"></div><div class="alv"><span>Value</span><input type="color" id="exh_v" value="%EXH_V%"></div><input type="text" class="lbl" id="exh_lbl" maxlength="12" value="%EXH_LBL%" placeholder="Exhaust"></div>
         <div class="gauge-color-row"><span class="name">Chamber Temp</span><div class="alv"><span>Arc</span><input type="color" id="cht_a" value="%CHT_A%"></div><div class="alv"><span>Label</span><input type="color" id="cht_l" value="%CHT_L%"></div><div class="alv"><span>Value</span><input type="color" id="cht_v" value="%CHT_V%"></div><input type="text" class="lbl" id="cht_lbl" maxlength="12" value="%CHT_LBL%" placeholder="Chamber"></div>
@@ -998,6 +999,7 @@ static const char PAGE_HTML_2[] PROGMEM = R"rawliteral(
     <div class="card-head"><div><h3>Display panel</h3><p>Fixes for panel variants. Only change these if the screen looks wrong.</p></div></div>
 %INVCOL_ROW%
 %CYD_PANEL_ROW%
+%BLPIN_ROW%
   </div>
 
   <div class="card">
@@ -1015,6 +1017,7 @@ static const char PAGE_HTML_2[] PROGMEM = R"rawliteral(
       <label for="btnpin">Button GPIO pin</label>
       <input type="number" id="btnpin" class="mono" min="1" max="48" value="%BTN_PIN%" style="max-width:120px">
     </div>
+%TOUCH_TEST_ROW%
   </div>
 
   <div class="card">
@@ -1345,6 +1348,24 @@ R"rawliteral(
       </div>
       <div id="rollbackStatus" role="status" aria-live="polite" class="small" style="margin-top:var(--sp-2)"></div>
     </div>
+  </div>
+
+  <div class="card" id="secCard">
+    <div class="card-head"><div><h3>Security</h3><p>Ask for a PIN before anyone on your network can open this page. <code>/status</code> stays open for integrations.</p></div></div>
+    <div class="field"><label for="secMode">Portal access</label>
+      <select id="secMode" data-nodirty onchange="secModeChanged()">
+        <option value="0">Open, no PIN</option>
+        <option value="1">My own PIN</option>
+        <option value="2">PIN shown on the device</option>
+      </select></div>
+    <div class="field" id="secPinRow" style="display:none"><label for="secPin">PIN, 4-8 digits</label>
+      <input type="password" id="secPin" data-nodirty inputmode="numeric" maxlength="8" autocomplete="new-password"></div>
+    <div class="help-text" id="secHelp"></div>
+    <div class="action-bar" style="gap:var(--sp-2);flex-wrap:wrap">
+      <button type="button" class="btn btn-primary" onclick="saveSecurity()">Save security</button>
+      <button type="button" class="btn btn-ghost" id="secLogout" style="display:none" onclick="secLogout()">Sign out this browser</button>
+    </div>
+    <div id="secStatus" role="status" aria-live="polite" class="small" style="margin-top:var(--sp-2)"></div>
   </div>
 
   <div class="card" style="border-color:rgba(220, 69, 56, 0.30)">

@@ -4,7 +4,11 @@
 // =============================================================================
 //  Firmware version
 // =============================================================================
-#define FW_VERSION          "v4.0.5"
+#define FW_VERSION          "v4.1.0"
+
+// Sent on every Bambu cloud HTTPS call. Our own name: a borrowed slicer agent
+// string gets refused once Bambu retires that slicer version (#206).
+#define CLOUD_USER_AGENT    "BambuHelper/" FW_VERSION
 
 // Board variant — injected into the web UI for OTA asset filtering.
 // Normally set via build_flags in platformio.ini; this is a fallback.
@@ -185,28 +189,74 @@
 // in CLAUDE.md. (Pre-existing presence-only macros such as BOARD_HAS_PSRAM /
 // BOARD_HAS_BATTERY / BOARD_HAS_*_AUDIO are grandfathered - do not blanket-convert.)
 
-// JC3248W535 AXS15231B QSPI panel cannot address an arbitrary Y per draw, so all
-// drawing renders into a full-frame PSRAM sprite flushed once per loop tick. The
-// guarded code is AXS-typed (Panel_AXS15231B_AGFX, fixed 320x480) and is 1:1 with
-// JC today - a different full-frame panel (e.g. the CO5300 AMOLED) needs its own
-// path, not this one.
 // Round panel. All three print skins, the round clock face, the edge-glow ring
 // and the round idle/finished/AP screens are shared; only the LY_RND_* geometry
 // and the font tier differ per resolution.
 //
 // NOTE: derived here, so it is only visible to a TU that has already reached
 // this point in config.h. include/layout.h and src/display_gauges.h are both
-// included earlier than that and MUST keep the raw two-flag test.
-#if defined(DISPLAY_ROUND_240) || defined(DISPLAY_ROUND_480)
+// included earlier than that and MUST keep the raw flag test.
+#if defined(DISPLAY_ROUND_240) || defined(DISPLAY_ROUND_480) || defined(DISPLAY_ROUND_466)
 #define DISPLAY_IS_ROUND  1
 #else
 #define DISPLAY_IS_ROUND  0
 #endif
 
-#if defined(BOARD_IS_JC3248W535)
+// Full-frame PSRAM sprite: every draw lands in a native-size sprite (tft_ptr is
+// retargeted to it), user rotation is applied to the sprite, and flushFrame()
+// pushes the whole frame once per loop tick when dirty. The panel itself stays
+// at rotation 0. How the frame reaches the glass is per panel:
+//   PANEL_REQUIRES_AXS_FRAME_SPRITE  JC3248W535 AXS15231B - cannot address an
+//                                    arbitrary Y per draw (Panel_AXS15231B_AGFX);
+//                                    ES3C35P ST77922 QSPI shares the same
+//                                    pushRawPixels() contract (historical AXS name)
+//   PANEL_CO5300_FRAME_SPRITE        CO5300 AMOLED - drops odd-x / odd-width
+//                                    draws, and LovyanGFX's own AMOLED
+//                                    framebuffer mis-strides a 466 px width
+#if defined(BOARD_IS_JC3248W535) || defined(BOARD_IS_ES3C35P)
 #define PANEL_REQUIRES_AXS_FRAME_SPRITE  1
 #else
 #define PANEL_REQUIRES_AXS_FRAME_SPRITE  0
+#endif
+
+#if defined(BOARD_IS_AMOLED175)
+#define PANEL_CO5300_FRAME_SPRITE  1
+#else
+#define PANEL_CO5300_FRAME_SPRITE  0
+#endif
+
+#if PANEL_REQUIRES_AXS_FRAME_SPRITE || PANEL_CO5300_FRAME_SPRITE
+#define PANEL_HAS_FRAME_SPRITE  1
+#else
+#define PANEL_HAS_FRAME_SPRITE  0
+#endif
+
+// Panel class behind the AXS-contract frame sprite (display_ui.h FramePanel typedef).
+#if defined(BOARD_IS_ES3C35P)
+#define PANEL_FRAME_IS_ST77922  1
+#else
+#define PANEL_FRAME_IS_ST77922  0
+#endif
+
+// Brightness is a panel DCS register (AMOLED), not a PWM backlight GPIO.
+#if defined(BOARD_IS_AMOLED175)
+#define PANEL_BRIGHTNESS_DCS  1
+#else
+#define PANEL_BRIGHTNESS_DCS  0
+#endif
+
+// Backlight GPIO chosen in the portal (NVS), not at build time. Round GC9A01
+// modules come as 7-pin (BLK hardwired on) and 8-pin (BLK broken out), so one
+// build serves both. BACKLIGHT_PIN stays -1 there; read activeBacklightPin().
+// BACKLIGHT_PIN_SUGGEST is the portal hint (matches the square build's pin).
+#if defined(BOARD_IS_C3_ROUND)
+#define BACKLIGHT_PIN_RUNTIME  1
+#define BACKLIGHT_PIN_SUGGEST  5
+#elif defined(BOARD_IS_S3_ROUND)
+#define BACKLIGHT_PIN_RUNTIME  1
+#define BACKLIGHT_PIN_SUGGEST  13
+#else
+#define BACKLIGHT_PIN_RUNTIME  0
 #endif
 
 // Display reset/control routed through an I2C IO expander instead of GPIOs:
@@ -222,10 +272,32 @@
 // Touch panels where a wake tap reads as a long press (resistive XPT2046 - both the
 // library driver and the LovyanGFX shared-bus one on cyd_2432s024 - and AXS15231B).
 // main.cpp suppresses hold-to-dim on the sleep screens for these.
-#if defined(USE_XPT2046) || defined(USE_AXS_TOUCH) || defined(BOARD_IS_CYD_2432S024)
+#if defined(USE_XPT2046) || defined(USE_AXS_TOUCH) || defined(USE_ST77922_TOUCH) || defined(BOARD_IS_CYD_2432S024)
 #define TOUCH_WAKE_LONGPRESS  1
 #else
 #define TOUCH_WAKE_LONGPRESS  0
+#endif
+
+// Touch zones: the touch backend reports coordinates, so a tap can hit a screen
+// region. Enabled per board once its orientation is verified on the touch test
+// screen; every other board keeps the whole-screen gestures.
+#if defined(BOARD_IS_WS200) || defined(BOARD_IS_WS154) || defined(BOARD_IS_JC3248W535) || \
+    defined(BOARD_IS_FNK0104S)
+#define HAS_TOUCH_ZONES  1
+#else
+#define HAS_TOUCH_ZONES  0
+#endif
+
+// Raw touch -> panel native frame fixups (applied before the display rotation).
+// Default: the controller reports in the panel's native rotation-0 frame.
+#ifndef TOUCH_SWAP_XY
+#define TOUCH_SWAP_XY    0
+#endif
+#ifndef TOUCH_MIRROR_X
+#define TOUCH_MIRROR_X   0
+#endif
+#ifndef TOUCH_MIRROR_Y
+#define TOUCH_MIRROR_Y   0
 #endif
 
 // Buzzer wired to an IO-expander output bit instead of a GPIO (ws_lcd_28c).
@@ -263,7 +335,7 @@
 #define BOARD_HAS_ONBOARD_RGB_PWM    0
 #endif
 
-#if defined(BOARD_IS_S3_ZERO) || defined(BOARD_IS_ES3N28P)
+#if defined(BOARD_IS_S3_ZERO) || defined(BOARD_IS_ES3N28P) || defined(BOARD_IS_ES3C35P)
 #define BOARD_HAS_ONBOARD_RGB_PIXEL  1
 #else
 #define BOARD_HAS_ONBOARD_RGB_PIXEL  0
@@ -296,7 +368,7 @@
 #elif defined(DISPLAY_240x320) && !defined(BOARD_IS_C3)
 #define HAS_CARD_SKIN  1   // band path (CARD_BAND_RENDER); not on a C3 (DIY), too little RAM
 #elif !defined(DISPLAY_240x320) && !defined(DISPLAY_320x480) && !defined(DISPLAY_480x480) && \
-      !defined(DISPLAY_ROUND_240) && !defined(DISPLAY_ROUND_480) && !defined(DISPLAY_1024x600) && defined(BOARD_HAS_PSRAM)
+      !DISPLAY_IS_ROUND && !defined(DISPLAY_1024x600) && defined(BOARD_HAS_PSRAM)
 #define HAS_CARD_SKIN  1   // 240x240 square, PSRAM boards only (full-frame sprite)
 #else
 #define HAS_CARD_SKIN  0
@@ -322,8 +394,9 @@
 //
 //   HAS_HMS_UI           the feature exists at all - state fields, parser,
 //                        badge, error screen, alerts
-//   HAS_ERROR_TEXT_TABLE embedded print_error sentences (~36 KB flash)
-//   HAS_FULL_HMS_TABLE   embedded HMS sentences (~194 KB flash)
+//   HAS_ERROR_TEXT_TABLE embedded print_error sentences (~35 KB flash, X1C feed)
+//   HAS_FULL_HMS_TABLE   embedded HMS + print_error sentences of every printer
+//                        model (~690 KB flash)
 //   HAS_HMS_KNOWN_TABLE  embedded HMS key set, no sentences (~6 KB flash) -
 //                        derived, on wherever HAS_FULL_HMS_TABLE is off
 //
@@ -363,12 +436,13 @@
 // Fielded 16 MB devices never reflashed since v3.7.4 still carry the old
 // 1.75 MB OTA slot and will be told to repartition by the portal's update
 // checker; that is a known, accepted one-time migration.
-#if defined(BOARD_IS_WS154) || defined(BOARD_IS_WS200) || \
+#if defined(BOARD_IS_FNK0104S) || defined(BOARD_IS_WS154) || defined(BOARD_IS_WS200) || \
     defined(BOARD_IS_WS280) || defined(BOARD_IS_WS350) || \
     defined(BOARD_IS_JC3248W535) || defined(BOARD_IS_SC01PLUS) || \
     defined(BOARD_IS_ES3N28P) || defined(BOARD_IS_SC05X) || \
+    defined(BOARD_IS_ES3C35P) || \
     defined(BOARD_IS_SENSECAP) || defined(BOARD_IS_AMOLED216) || \
-    defined(BOARD_IS_WS28C) || defined(BOARD_IS_WS_P4_7B)
+    defined(BOARD_IS_WS28C) || defined(BOARD_IS_AMOLED175) || defined(BOARD_IS_WS_P4_7B)
 #define HAS_FULL_HMS_TABLE  1
 #else
 #define HAS_FULL_HMS_TABLE  0
@@ -378,9 +452,9 @@
 // (issue #164 - an X2D standing on two codes its own UI does not list, because
 // Bambu registers them and publishes no sentence). Answering that needs the key
 // set, not the text: a board carrying the full table already has it, and every
-// other board gets hms_known.h, the same 2014 keys with the sentences dropped
-// and grouped by attr - ~6 KB instead of ~194 KB. Both tables come out of the
-// same generator run, so the two paths can never disagree.
+// other board gets hms_known.h, the same keys with the sentences dropped, grouped
+// by attr and deduped - ~6 KB. Both tables come out of the same generator run, so
+// the two paths can never disagree.
 #if HAS_HMS_UI && !HAS_FULL_HMS_TABLE
 #define HAS_HMS_KNOWN_TABLE  1
 #else
@@ -403,14 +477,6 @@
 #if HAS_FULL_HMS_TABLE && !HAS_HMS_UI
 #error "HAS_FULL_HMS_TABLE requires HAS_HMS_UI"
 #endif
-
-// Published mirror of Bambu's error-text feed, read by the portal page in the
-// user's browser - never by the device. e.bambulab.com sends no CORS header at
-// all, so the page cannot read the feed directly; GitHub Pages sends
-// "Access-Control-Allow-Origin: *", and release.py refreshes this copy.
-// Boards that carry the full table on-device resolve text themselves and only
-// fall back to this for codes the table does not have.
-#define HMS_MIRROR_URL  "https://keralots.github.io/BambuHelper/errors/hms_en.json"
 
 // Signing into a Bambu account from the device itself (portal form -> cloud
 // token, no Companion Tool). Every board carries it: gzipping the portal's CSS
@@ -447,12 +513,14 @@
 // =============================================================================
 //  Physical button
 // =============================================================================
-#if defined(BOARD_IS_DIY)
-#define BUTTON_DEFAULT_PIN    0       // DIY: no button assumed; user configures in web UI
+#if defined(BOARD_IS_DIY) || defined(BOARD_IS_FNK0104S)
+#define BUTTON_DEFAULT_PIN    0       // no physical button assumed; user configures in web UI
 #elif defined(DISPLAY_240x320)
 #define BUTTON_DEFAULT_PIN    0       // CYD: GPIO4 is RGB LED, not usable
 #elif defined(BOARD_IS_WS28C) || defined(BOARD_IS_WS_P4_7B)
 #define BUTTON_DEFAULT_PIN    0       // Touch is the default input; no external button assumed
+#elif defined(BOARD_IS_AMOLED175)
+#define BUTTON_DEFAULT_PIN    0       // AMOLED 1.75: touch is the input; GPIO4 is QSPI D0
 #elif defined(BOARD_IS_SENSECAP)
 #define BUTTON_DEFAULT_PIN    38      // SenseCAP Indicator: GPIO38 (inverted, normally HIGH)
 #else
@@ -473,7 +541,7 @@
 //  Edge glow (border light effect on print complete / failed)
 // =============================================================================
 #define GLOW_THICKNESS_PX        8         // border band thickness (rectangular)
-#if defined(BOARD_IS_JC3248W535)
+#if PANEL_HAS_FRAME_SPRITE
 #define GLOW_ANIM_MS             80        // every tick flushes the full QSPI frame - keep modest
 #elif DISPLAY_IS_ROUND
 #define GLOW_ANIM_MS             40        // round ring = a few fillArc wedges, 25 fps fine
@@ -503,11 +571,9 @@
 // =============================================================================
 //  Buzzer (optional passive buzzer)
 // =============================================================================
-#if defined(BOARD_IS_WS_P4_7B)
-#define BUZZER_DEFAULT_PIN    0       // ES8311 audio; never drive an arbitrary GPIO
-#elif defined(BOARD_IS_DIY)
-// DIY: no buzzer assumed - the generic C3 default (GPIO3) is often the display's
-// MOSI, and the S3 default (GPIO5) a common SCLK. Disable; user picks a free pin.
+#if defined(BOARD_IS_WS_P4_7B) || defined(BOARD_IS_DIY) || defined(BOARD_IS_FNK0104S)
+// No buzzer assumed on this board profile; GPIO assignments remain available
+// for the display, touch controller and future peripherals.
 #define BUZZER_DEFAULT_PIN    0
 #elif defined(BOARD_IS_C3)
 #define BUZZER_DEFAULT_PIN    3       // C3: GPIO 3 (GPIO 5 is backlight)
@@ -553,6 +619,14 @@
 // S3 default (GPIO 5) is this board's display SCLK — initBuzzer() drives the pin
 // as a GPIO regardless of the enabled flag, which would hijack SCLK and freeze
 // the panel after boot. Disable (0) so the SPI clock is left alone.
+#define BUZZER_DEFAULT_PIN    0
+#elif defined(BOARD_IS_AMOLED175)
+// Waveshare AMOLED 1.75: sound is the ES8311 I2S codec, which ignores the pin.
+// The generic S3 default (GPIO 5) is a QSPI data line here.
+#define BUZZER_DEFAULT_PIN    0
+#elif defined(BOARD_IS_ES3C35P)
+// LCDwiki ES3C35P: no buzzer; audio is an ES8311 codec + amp, which has no GPIO
+// backend here. The generic S3 default (GPIO 5) is this board's SD CLK. Disable (0).
 #define BUZZER_DEFAULT_PIN    0
 #elif defined(BOARD_IS_WS28C)
 // Waveshare 2.8C: the buzzer is expander bit 7, not a GPIO, so there is no pin
@@ -626,6 +700,8 @@
 #if BOARD_HAS_ONBOARD_RGB_PIXEL
 #if defined(BOARD_IS_ES3N28P)
 #define ONBOARD_RGB_DATA_PIN  42
+#elif defined(BOARD_IS_ES3C35P)
+#define ONBOARD_RGB_DATA_PIN  40    // LCDwiki ES3C35P WS2812
 #else
 #define ONBOARD_RGB_DATA_PIN  21    // Waveshare ESP32-S3-Zero
 #endif

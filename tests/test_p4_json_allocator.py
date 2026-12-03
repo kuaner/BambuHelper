@@ -5,11 +5,11 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-JSON = ROOT / '.pio/libdeps/ws_p4_lcd_7b_rev1/ArduinoJson/src'
+JSON = next((ROOT / '.pio/libdeps').glob('ws_p4_lcd_7b*/ArduinoJson/src'), None)
 
 
 class P4JsonAllocatorTests(unittest.TestCase):
-    @unittest.skipUnless(shutil.which('c++') and JSON.exists(), 'Build P4 first')
+    @unittest.skipUnless(shutil.which('c++') and JSON, 'Build P4 first')
     def test_regions_growth_and_allocation_failures(self):
         output = ROOT / '.cache' / 'p4-json-allocator-test'
         subprocess.run([

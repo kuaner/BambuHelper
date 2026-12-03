@@ -6,11 +6,11 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-JSON_INCLUDE = ROOT / ".pio/libdeps/ws_p4_lcd_7b_rev1/ArduinoJson/src"
+JSON_INCLUDE = next((ROOT / '.pio/libdeps').glob('ws_p4_lcd_7b*/ArduinoJson/src'), None)
 
 
 class AmsTelemetryTests(unittest.TestCase):
-    @unittest.skipUnless(shutil.which("c++") and JSON_INCLUDE.exists(), "Build the P4 env first")
+    @unittest.skipUnless(shutil.which("c++") and JSON_INCLUDE, "Build the P4 env first")
     def test_numeric_string_zero_and_delta_reports(self):
         arduino = r'''
         #pragma once
@@ -18,11 +18,6 @@ class AmsTelemetryTests(unittest.TestCase):
         #include <cstddef>
         #include <cstring>
         #include <cstdio>
-        inline size_t strlcpy(char* dst, const char* src, size_t cap) {
-          size_t n = strlen(src);
-          if (cap) { size_t k = n < cap - 1 ? n : cap - 1; memcpy(dst, src, k); dst[k] = 0; }
-          return n;
-        }
         '''
         source = r'''
         #include <cassert>
@@ -64,6 +59,30 @@ class AmsTelemetryTests(unittest.TestCase):
           apply(R"([{"id":1,"humidity_raw":0,"dry_time":"0"}])", false);
           assert(state.units[1].humidityRaw == 0 && state.units[1].humidityRawKnown);
           assert(!state.anyDrying);
+          // Newer units use four-slot display groups, but readings and slot
+          // ownership follow the physical IDs across partial/reordered reports.
+          apply(R"([{"id":32,"tray":[{"id":0},{"id":4},{"id":8}],
+                    "zone_info":[{"zone_id":1,"zone_slots":[0,1,2,3],"humidity_raw":27},
+                                 {"zone_id":"0","zone_slots":[4,5,6,7,8],"humidity_raw":"0","dry_time":"50"}]},
+                    {"id":128,"tray":[{"id":0}]}])", true);
+          assert(state.unitCount==4 && state.units[0].zone==1 && state.units[1].zone==0);
+          assert(state.units[1].humidityRawKnown && state.units[1].humidityRaw==0);
+          assert(state.units[1].dryRemainMin==50 && state.units[2].dryRemainMin==0);
+          assert(state.units[2].trayBase==8 && state.units[2].trayCount==1);
+          state.trays[8].present=true; state.trays[8].weightG=750; state.activeTray=8;
+          const char* delta = R"([{"id":"32","tray":[{"id":"5"}],
+                                  "humidity_raw":22,"zone_info":[{"zone_id":1,"zone_slots":[0,4,8],"humidity_raw":19,"dry_time":0}]}])";
+          assert(!deserializeJson(doc,delta));
+          assert(!completeAmsInventory(state,doc.as<JsonArrayConst>()));
+          apply(delta,false);
+          assert(state.units[0].humidityRaw==19 && state.units[1].zone==0 && state.units[1].humidityRaw==0);
+          assert(state.units[1].dryRemainMin==50 && state.trays[8].weightG==750 && state.unitCount==4);
+          apply(R"([{"id":128},{"id":32}])",true);
+          assert(state.units[3].id==32 && state.trays[12].weightG==750 && state.activeTray==12);
+          apply(R"([{"id":32,"tray":[{"id":0},{"id":1},{"id":2},{"id":3},{"id":4},{"id":5},{"id":6}]}])",true);
+          assert(state.unitCount==2 && state.units[1].trayCount==3 && state.activeTray==255);
+          apply("[]",true);
+          assert(!state.unitCount && !state.anyDrying);
         }
         '''
         with tempfile.TemporaryDirectory() as tmp:

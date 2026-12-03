@@ -1,3 +1,16 @@
+/* Portal security: a 401 means this browser is no longer signed in - reload,
+   and the device answers / with its sign-in page. */
+(function(){
+  var f = window.fetch;
+  if (!f) return;
+  window.fetch = function(){
+    return f.apply(this, arguments).then(function(r){
+      if (r.status === 401 && !window.bhAuthReload) { window.bhAuthReload = 1; location.reload(); }
+      return r;
+    });
+  };
+})();
+
 /* ============ Loader / section dispatcher ============ */
 var SECTION_LABELS = {
   printer: 'Printer Settings',
@@ -133,7 +146,7 @@ var gaugeTypes = [
   {name:'AMS 2 Filament',     group:'AMS filament (quad)'},/* 20 */
   {name:'AMS 3 Filament',     group:'AMS filament (quad)'},/* 21 */
   {name:'AMS 4 Filament',     group:'AMS filament (quad)'},/* 22 */
-  {name:'Aux Fan Right (X2D)',group:'Fans'},              /* 23 */
+  {name:'Aux Fan Right',group:'Fans'},              /* 23 */
   {name:'Exhaust Fan',        group:'Fans'},              /* 24 */
   {name:'AMS 1 Bars',         group:'AMS filament (bars)'},/* 25 */
   {name:'AMS 2 Bars',         group:'AMS filament (bars)'},/* 26 */
@@ -786,6 +799,8 @@ function saveWifi(){
 function toggleBtnPin(){
   var v = document.getElementById('btntype').value;
   document.getElementById('btnPinRow').style.display = (v === '0' || v === '3') ? 'none' : 'block';
+  var tt = document.getElementById('touchTestRow');   /* only on touch-zone boards */
+  if (tt) tt.style.display = (v === '3') ? '' : 'none';
   toggleBuzPin();
   applyGestureVis();
 }
@@ -1556,11 +1571,15 @@ function hmsBareCode(code){
   return String(code).replace(/^HMS[_-]/i, '').replace(/[_-]/g, '').toUpperCase();
 }
 
-function hmsText(map, code, dev){
-  if (dev) return dev;
-  if (!map) return '';
-  var k = hmsBareCode(code);
-  return map[k] || '';
+/* alt holds the wordings that differ by printer model: {code: {text: "sn,sn"}},
+   sn being the first 3 serial characters. Missing from older mirrors. The mirror
+   outranks the device text: a 4 MB board carries one wording for all models. */
+function hmsText(kind, code, dev, model){
+  var m = _hmsTexts;
+  if (!m || !m[kind]) return dev || '';
+  var k = hmsBareCode(code), alt = model && m.alt && m.alt[kind] && m.alt[kind][k];
+  for (var t in alt || {}) if (alt[t].split(',').indexOf(model) >= 0) return t;
+  return m[kind][k] || dev || '';
 }
 
 /* Every per-code wiki page sits under a model path segment (x1, a1-mini, a2l,
@@ -1570,8 +1589,7 @@ function hmsText(map, code, dev){
    of its links use "-" between the code groups, not "_"). Where the map is
    missing - a full-table board never fetches the mirror, and the text lookup
    can be switched off - link the HMS index, which lists every documented code
-   and never 404s. Only ~224 of 2014 codes have a page at all, so the index is
-   the common case either way. */
+   and never 404s. About half the codes have a page. */
 var HMS_WIKI_INDEX = 'https://wiki.bambulab.com/en/hms/home';
 function hmsWikiUrl(code){
   var m = _hmsTexts && _hmsTexts.wiki, p = m && m[hmsBareCode(code)];
@@ -1581,7 +1599,7 @@ function hmsWikiUrl(code){
 function hmsRender(){
   var el = document.getElementById('hmsLive');
   if (!el || !_hmsLast) return;
-  var h = '', need = false, m = _hmsTexts || {};
+  var h = '', need = false;
 
   for (var i = 0; i < _hmsLast.length; i++){
     var d = _hmsLast[i];
@@ -1589,15 +1607,15 @@ function hmsRender(){
     var rows = '';
 
     if (d.printError){
-      var t = hmsText(m.err, d.printError, d.printErrorText);
-      if (!t && !d.printErrorText) need = true;
+      var t = hmsText('err', d.printError, d.printErrorText, d.errModel);
+      if (!HMS_ON_DEVICE) need = true;
       rows += hmsRow(d.printError, d.printErrorCancel ? 0 : 1, '', t, false, '',
                      d.printErrorCancel ? 'Canceled' : 'Print error');
     }
 
     var a = d.hms || [];
     for (var j = 0; j < a.length; j++){
-      var e = a[j], tx = hmsText(m.hms, e.code, e.text);
+      var e = a[j], tx = hmsText('hms', e.code, e.text, d.errModel);
       if (!tx && !e.text) need = true;
       rows += hmsRow(e.code, e.sev, e.module, tx, e.baseline, hmsWikiUrl(e.code));
     }
@@ -1880,6 +1898,23 @@ function waitForReboot(st){
   })();
 }
 
+/* Round GC9A01 boards: backlight GPIO for 8-pin modules (0 = none). The row
+   only exists on those builds. The device reboots so the old pin is released
+   and the Brightness card appears or disappears with the new pin. */
+function saveBlPin(btn){
+  var inp = document.getElementById('blpin'), st = document.getElementById('blpinHint');
+  if (!inp || !st) return;
+  var v = parseInt(inp.value, 10);
+  if (isNaN(v) || v < 0 || v > 48){ showToast('Enter a GPIO 0-48'); return; }
+  btn.disabled = true;
+  fetch('/save/toggle',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'key=blpin&val='+v})
+    .then(function(r){
+      if (!r.ok){ btn.disabled = false; showToast('GPIO ' + v + ' is not available on this board'); return; }
+      waitForReboot(st);
+    })
+    .catch(function(e){ btn.disabled = false; showToast('Save failed'); console.warn('saveBlPin:',e); });
+}
+
 /* Rollback: the device tells us whether the inactive app slot holds a
    different, bootable firmware; if so the "Previous firmware" block appears.
    The slot's version is only known when that firmware was new enough to
@@ -1989,6 +2024,52 @@ function factoryReset(){
   location = '/reset';
 }
 
+/* ============ Security (portal PIN) ============ */
+var secHasPin = false;
+function secModeChanged(){
+  var m = document.getElementById('secMode').value;
+  var row = document.getElementById('secPinRow');
+  var pin = document.getElementById('secPin');
+  row.style.display = (m === '1') ? '' : 'none';
+  pin.placeholder = secHasPin ? 'Leave empty to keep the current PIN' : '';
+  var h = {
+    '0': 'Anyone on your network can open this page, change settings and upload firmware.',
+    '1': 'Sign in with your PIN. Forgot it? The sign-in page can show a one-time PIN on the device. For curl, pass the PIN as the password: curl -u x:PIN ... The Companion Tool cannot push settings while a PIN is on.',
+    '2': 'Each sign-in shows a fresh 6-digit PIN on the device screen for 2 minutes. curl and the Companion Tool cannot push settings in this mode - switch Security off for that.'
+  };
+  document.getElementById('secHelp').textContent = h[m] || '';
+}
+function secLoad(){
+  if (!document.getElementById('secCard')) return;
+  fetch('/auth/config').then(function(r){return r.ok ? r.json() : null;}).then(function(j){
+    if (!j) return;
+    secHasPin = !!j.hasPin;
+    document.getElementById('secMode').value = String(j.mode);
+    document.getElementById('secLogout').style.display = j.signedIn ? '' : 'none';
+    secModeChanged();
+  }).catch(function(e){console.warn('secLoad:', e);});
+}
+function saveSecurity(){
+  var m = document.getElementById('secMode').value;
+  var pin = document.getElementById('secPin').value.trim();
+  var st = document.getElementById('secStatus');
+  if (m === '1' && !pin && !secHasPin) { st.textContent = 'Enter a PIN first.'; return; }
+  if (pin && !/^[0-9]{4,8}$/.test(pin)) { st.textContent = 'The PIN must be 4-8 digits.'; return; }
+  var body = 'mode=' + m + (m === '1' && pin ? '&pin=' + encodeURIComponent(pin) : '');
+  fetch('/auth/config', {method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body: body})
+    .then(function(r){return r.text().then(function(t){return {ok:r.ok, t:t};});})
+    .then(function(r){
+      if (!r.ok) { st.textContent = r.t; return; }
+      document.getElementById('secPin').value = '';
+      st.textContent = m === '0' ? 'Security off.' : 'Saved. This browser stays signed in.';
+      showToast('Security saved');
+      secLoad();
+    }).catch(function(){ st.textContent = 'Save failed.'; });
+}
+function secLogout(){
+  fetch('/auth/logout', {method:'POST'}).then(function(){ location.reload(); });
+}
+
 /* ============ After-print reveal ============ */
 function toggleAfterPrint(){
   var v = document.getElementById('afterprint').value;
@@ -2014,6 +2095,16 @@ function glowTestNow(){
   var p = new URLSearchParams();
   p.append('clr', document.getElementById('glow_clr').value);
   fetch('/glow/test',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:p.toString()});
+}
+
+function touchTestNow(btn){
+  fetch('/touch/test',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'on=1'})
+    .then(function(r){
+      if (!r.ok) return;
+      btn.textContent = 'Touch test - open on the device';
+      setTimeout(function(){ btn.textContent = 'Touch test'; }, 5000);
+    })
+    .catch(function(){ btn.textContent = 'Touch test'; });
 }
 
 /* ============ Timezone list (AJAX-loaded to keep PROGMEM small) ============ */
@@ -2067,6 +2158,7 @@ applyThemeMode(document.documentElement.getAttribute('data-theme') || 'dark');
   if (document.getElementById('powerTabBar')) setTimeout(function(){ selectPowerTab(0); }, 140);
   refreshHwInfo();
   initRollback();
+  secLoad();
   refreshTopStatusDots();
   setInterval(refreshTopStatusDots, 5000);
 })();

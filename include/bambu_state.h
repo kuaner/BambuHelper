@@ -40,12 +40,22 @@ inline bool isCloudMode(ConnMode m) { return m == CONN_CLOUD || m == CONN_CLOUD_
 // correct even though the unit itself isn't displayed.
 #define AMS_TRAY_OVERFLOW  253
 
+// A unit with more than four trays (AMS 3H: one unit, id 32, nine trays) is kept
+// as consecutive units[] entries sharing its id, four trays each, told apart by
+// trayBase. Everything drawn from units[] is built around groups of four.
+
 struct AmsTray {
   bool     present;        // tray physically present
   uint16_t colorRgb565;    // pre-converted for TFT
   char     type[16];       // "PLA Matte" etc.
   int8_t   remain;         // 0-100%, -1 = unknown/third-party
+  uint16_t weightG;        // spool net weight from tray_weight, 0 = unknown
 };
+
+inline int16_t filamentGramsLeft(int8_t remain, uint16_t weightG) {
+  if (remain < 0 || remain > 100 || !weightG) return -1;
+  return (static_cast<uint32_t>(remain) * weightG + 50) / 100;
+}
 
 struct AmsUnit {
   bool     present;               // unit detected in MQTT data
@@ -53,11 +63,15 @@ struct AmsUnit {
   uint8_t  humidity;              // 0-5 scale; direction can vary by AMS model/firmware
   uint8_t  humidityRaw;           // raw RH percent when reported; preferred for display color
   bool     humidityRawKnown;      // 0% is valid; distinguish it from a missing field
+  bool     tempKnown;             // the temperature may be a real zero
   float    temp;                  // current temperature inside AMS
   uint16_t dryRemainMin;          // minutes remaining, 0 = not drying
   uint16_t dryTotalMin;           // captured at drying start (for progress calc)
   uint8_t  trayCount;             // actual trays parsed (4 for AMS2, 1 for AMS HT)
+  uint8_t  trayBase;              // first tray id of this group: 0, or 4 / 8 on a split unit
+  uint8_t  zone;                  // zone_info id the readings come from, AMS_ZONE_NONE = unit fields
 };
+#define AMS_ZONE_NONE  255
 
 inline bool hasAmsHumidityPercent(const AmsUnit& unit) {
   return unit.humidityRawKnown || unit.humidityRaw > 0;
@@ -146,6 +160,14 @@ inline uint8_t amsModelForUnitId(const AmsState& a, uint8_t id) {
     return a.module[i].model == AMS_MODEL_HT ? AMS_MODEL_NONE : a.module[i].model;
   }
   return AMS_MODEL_NONE;
+}
+
+// This entry is one of several groups of a single physical unit.
+inline bool amsUnitIsSplit(const AmsState& a, uint8_t i) {
+  if (i >= AMS_MAX_UNITS || !a.units[i].present) return false;
+  if (a.units[i].trayBase > 0) return true;
+  return i + 1 < AMS_MAX_UNITS && a.units[i + 1].present &&
+         a.units[i + 1].trayBase > 0 && a.units[i + 1].id == a.units[i].id;
 }
 
 // ── Printer errors: print.hms + print.print_error ───────────────────────────
@@ -425,6 +447,7 @@ inline const char* stgCurLabel(int8_t stg) {
     case 75: return "Bed Underside Chk";
     case 76: return "Pre-Extruding";
     case 77: return "Preparing AMS";
+    case 82: return "Stabilizing Bed";   // H3C
     default: return nullptr;
   }
 }

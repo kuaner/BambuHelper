@@ -6,7 +6,13 @@
 
 // Forward-declare the panel type so callers can use the pointer without
 // pulling in the full header (which includes Arduino_GFX headers).
-namespace lgfx { inline namespace v1 { class Panel_AXS15231B_AGFX; } }
+namespace lgfx { inline namespace v1 { class Panel_AXS15231B_AGFX; class Panel_ST77922_QSPI; } }
+// Panel wrapper type of the boards that draw into a full-frame PSRAM sprite.
+#if PANEL_FRAME_IS_ST77922
+typedef lgfx::Panel_ST77922_QSPI FramePanel;
+#else
+typedef lgfx::Panel_AXS15231B_AGFX FramePanel;
+#endif
 
 enum ScreenState {
   SCREEN_SPLASH,
@@ -25,8 +31,19 @@ enum ScreenState {
   SCREEN_POWER_CONFIRM, // fullscreen plug on/off confirmation (#136); hold to confirm
   SCREEN_DRY_PEEK,      // AMS drying view tapped up during a print (#150); auto-closes
   SCREEN_HMS,           // printer error detail; tap to open while one is active
-  SCREEN_AMS            // P4: full AMS overview, available from either display style
+  SCREEN_AMS,            // P4: full AMS overview, available from either display style
+  SCREEN_PORTAL_PIN,    // portal sign-in PIN, shown on request from the browser
+  SCREEN_TOUCH_TEST,    // touch orientation check, opened from the portal (HAS_TOUCH_ZONES)
+  SCREEN_AMS_DETAIL     // one AMS unit in full, tapped up from its zone (HAS_TOUCH_ZONES)
 };
+
+// The displayed printer is covered by the "Printer Off" / "starting" overlay (#177).
+bool displayedPrinterOff();
+// AMS unit shown on SCREEN_AMS_DETAIL (index into the displayed printer's
+// ams.units[]). Owned by main.cpp.
+uint8_t amsDetailUnitIndex();
+// AMS unit a gauge tile type shows, or -1 for a non-AMS gauge.
+int8_t amsUnitOfGauge(uint8_t gaugeType);
 
 // How long a tapped-up error screen stays before it drops back on its own.
 // Long enough to read a wrapped sentence, short enough that walking away does
@@ -96,6 +113,10 @@ uint8_t dryingUnitCount(const AmsState& ams);
 // Restart the rotation at the first drying unit. Called when a peek opens so
 // the unit shown is deterministic rather than a function of wall-clock timing.
 void resetDryingRotation();
+// Tap on the idle drying screen (#203): show the next unit. False when there is
+// nothing to step, or past the last unit (rewound to the first) so the tap can
+// carry on down the cycle.
+bool dryingTapNextUnit();
 
 extern lgfx::LovyanGFX* tft_ptr;
 // Macro (NOT a reference) so callers' `tft.method()` always dereferences the
@@ -108,9 +129,9 @@ extern lgfx::LovyanGFX* tft_ptr;
 // LGFX_Device, not LovyanGFX, so it cannot go through `tft`.
 lgfx::LGFX_Device& displayDevice();
 
-// Direct pointer to the AXS15231B panel wrapper; only non-null on
-// BOARD_IS_JC3248W535 builds. Used by the sprite direct-push diagnostic.
-extern lgfx::Panel_AXS15231B_AGFX* g_axs_panel;
+// Direct pointer to the frame-sprite panel wrapper; only non-null when
+// PANEL_REQUIRES_AXS_FRAME_SPRITE. flushFrame() pushes the sprite through it.
+extern FramePanel* g_axs_panel;
 
 void initDisplay();
 void updateDisplay();
@@ -124,15 +145,15 @@ bool screenCaptureBegin(const uint16_t** buf, int16_t* w, int16_t* h);
 void screenCaptureEnd();
 
 // Flush the off-screen framebuffer sprite to the panel in one contiguous
-// raster write. No-op on boards that draw directly (all except
-// BOARD_IS_JC3248W535, which uses a full-screen PSRAM sprite to work around
-// the AXS15231B QSPI-mode addressing limits). Call once per loop tick after
+// raster write. No-op on boards that draw directly (all except the
+// PANEL_REQUIRES_AXS_FRAME_SPRITE ones - JC3248W535 and ES3C35P - whose QSPI
+// panels cannot take arbitrary windows). Call once per loop tick after
 // UI draws to commit the frame.
 void flushFrame();
 
 // Mark the off-screen framebuffer sprite as dirty so the next flushFrame()
 // actually pushes to the panel. No-op on boards that draw directly (all
-// except BOARD_IS_JC3248W535). Call from any code path that writes pixels
+// except PANEL_REQUIRES_AXS_FRAME_SPRITE). Call from any code path that writes pixels
 // into the sprite; a keepalive tick in flushFrame() guarantees the panel
 // still gets a refresh even if a dirty mark is missed.
 void markFrameDirty();
@@ -150,6 +171,7 @@ uint8_t getEffectiveBrightness(); // current brightness (night or normal)
 bool isNightModeActive();     // night mode enabled AND inside the night window
 bool isNightBlackout();       // night window with brightness 0, no wake override running
 void nightWake();             // button press during a blackout: light the panel briefly
+void setClockFullBright(bool on); // clock opened on demand: normal brightness, not the screensaver level
 
 // True only on portrait layout profiles that define LAYOUT_HAS_SPLIT and are not
 // currently in a landscape rotation. Gates the split (dual-printer) screen so it
@@ -195,6 +217,8 @@ const char* nozzleSideLabel(char side);
 // renderer formats AMS labels identically. Each writes a NUL-terminated string.
 void formatAmsNumberLabel(char* out, size_t len, uint8_t unitIndex);   // "<base> 1".."4"
 void formatAmsLetterLabel(char* out, size_t len, uint8_t unitIndex);   // "<base> A".."D"
+// A split unit's group as its slot range ("5-8"); false = not split, out untouched.
+bool formatAmsSplitLabel(char* out, size_t len, const AmsState& ams, uint8_t unitIndex);
 void formatAmsDryName(char* out, size_t len, bool isHT, uint8_t displayNum,
                       uint8_t dryDisplayIdx, uint8_t dryCount);        // "<base>[ HT] N  (x/y)"
 

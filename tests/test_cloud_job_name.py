@@ -6,11 +6,11 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-JSON = ROOT / '.pio/libdeps/ws_p4_lcd_7b_rev1/ArduinoJson/src'
+JSON = next((ROOT / '.pio/libdeps').glob('ws_p4_lcd_7b*/ArduinoJson/src'), None)
 
 
 class CloudJobNameTests(unittest.TestCase):
-    @unittest.skipUnless(shutil.which('c++') and JSON.exists(), 'Build P4 first')
+    @unittest.skipUnless(shutil.which('c++') and JSON, 'Build P4 first')
     def test_names_and_identity(self):
         source = r'''
 #include "cloud_job_name.h"

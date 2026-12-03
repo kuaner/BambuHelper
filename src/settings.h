@@ -77,6 +77,9 @@ inline const char* gaugeLabelOr(const char* override_, const char* def) {
   return (override_ && override_[0]) ? override_ : def;
 }
 void sanitizeGaugeLabel(const char* in, char* out, size_t outLen);
+// Backlight GPIO in effect: BACKLIGHT_PIN, the portal pin on runtime boards, or -1.
+int8_t activeBacklightPin();
+
 void utf8TrimPartial(char* s);
 
 #if defined(BOARD_IS_WS_P4_7B)
@@ -89,6 +92,7 @@ extern char wifiSSID[33];
 extern char wifiPass[65];
 extern uint8_t brightness;
 extern DisplaySettings dispSettings;
+
 
 // The live neutral text colors (#163). Defined here rather than in config.h so
 // there is exactly one definition and no per-file #undef dance: a drawing file

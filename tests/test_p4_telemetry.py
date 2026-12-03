@@ -9,17 +9,36 @@ JSON_INCLUDE = next((ROOT / '.pio/libdeps').glob('ws_p4_lcd_7b*/ArduinoJson/src'
 
 @unittest.skipUnless(shutil.which('c++') and JSON_INCLUDE, 'Build P4 first')
 class P4TelemetryTests(unittest.TestCase):
-    def run_probe(self, source, output):
+    def run_probe(self, source, output, *extra_sources):
         subprocess.run(['c++', '-std=c++17', '-DBOARD_IS_WS_P4_7B=1',
             '-DARDUINOJSON_ENABLE_ARDUINO_STRING=0', '-DARDUINOJSON_ENABLE_ARDUINO_STREAM=0',
             '-DARDUINOJSON_ENABLE_ARDUINO_PRINT=0', '-DARDUINOJSON_ENABLE_PROGMEM=0',
             '-I', str(ROOT/'tools/p4_preview/stubs'), '-I', str(JSON_INCLUDE),
-            '-I', str(ROOT/'include'), '-I', str(ROOT/'src'), str(source), '-o', str(output)], check=True)
+            '-I', str(ROOT/'include'), '-I', str(ROOT/'src'), str(source), *map(str, extra_sources), '-o', str(output)], check=True)
         subprocess.run([str(output)], check=True, timeout=10)
 
     def test_silent_subscription_and_next_print(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.run_probe(ROOT/'tests/p4_mqtt_report_recovery_test.cpp', Path(tmp)/'probe')
+
+    def test_hms_lookup_uses_the_printer_model_and_keeps_fatal_errors(self):
+        source = r'''
+#include "settings.h"
+#include "hms_lookup.h"
+#include <cassert>
+P4UiSettings p4UiSettings;
+int main() {
+    assert(!hmsIsDescribed("20P", 0x07002000, 0x00020025));
+    assert(hmsIsDescribed("00M", 0x07002000, 0x00020025));
+    assert(hmsLookupText("00M", 0x07002000, 0x00020025));
+    assert(hmsIsDescribed("???", 0x07002000, 0x00020025));
+    assert(hmsIsDescribed("20P", 0xffffffff, 0x0001ffff));
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / 'hms.cpp'
+            probe.write_text(source)
+            self.run_probe(probe, Path(tmp) / 'probe', ROOT / 'src/hms_lookup.cpp')
 
     def test_nozzle_metadata_is_keyed_by_extruder_and_retained_on_delta(self):
         source = r'''

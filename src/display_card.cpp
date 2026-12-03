@@ -18,6 +18,7 @@
 #include "battery.h"
 #include "thumb_fetch.h"
 #include "p4_tasmota_stub.h"
+#include "touch_zones.h"
 
 // ---------------------------------------------------------------------------
 //  Frame snapshot. Everything the card shows, captured once per tick; the
@@ -27,11 +28,11 @@
 enum CardKind : uint8_t { CK_PRINTING = 0, CK_FINISHED = 1, CK_IDLE = 2, CK_AMS = 3 };
 
 struct CardTray  { uint16_t color; char type[12]; uint8_t present; uint8_t active; int8_t remain;
-                   char mark; };   // idle swatch list: 'x' tray, '|' unit gap, '/' HT group
+                   char mark; int16_t grams; uint8_t unitP1; };   // grams -1 = show remain%   // idle swatch list: 'x' tray, '|' unit gap, '/' HT group
 struct CardCell  { char lbl[10]; char lblShort[7]; int16_t val; uint8_t unit; uint8_t accent; uint16_t vclr; };
-struct CardChip  { uint16_t color; char type[12]; uint8_t known; uint8_t active; int8_t remain; };
+struct CardChip  { uint16_t color; char type[12]; uint8_t known; uint8_t active; int8_t remain; int16_t grams; };
 // AMS page: one tile per tray, boxes = an AMS unit (4 tiles), an AMS HT or the external spool (1 tile).
-struct CardAmsTile { uint16_t color; char type[10]; char slot[4]; uint8_t present, active; int8_t remain; };
+struct CardAmsTile { uint16_t color; char type[10]; char slot[4]; uint8_t present, active; int8_t remain; int16_t grams; };
 struct CardAmsBox  {
   char label[GAUGE_LABEL_LEN + 8];  // "<base> <suffix>"; sized for a full custom base
   char suffix[4];          // "A".."D" or "HT" - kept apart so it survives name fitting
@@ -86,6 +87,7 @@ struct CardFrame {
   uint32_t thumbGen;
   // AMS column / strip; amsInBand = square: the slots replace the 2nd temperature row
   uint8_t  amsShow, amsInBand;
+  uint8_t  amsUnitP1;   // AMS unit listed + 1 (0 = none / EXT only / 5th+ unit) - tap target
   char     amsLabel[12];
   char     amsHum[8];
   uint8_t  trayCount;
@@ -308,32 +310,39 @@ static void formatClock(time_t t, char* buf, size_t n, char* ampm, size_t an) {
   }
 }
 
-// Raw id of the unit last seen feeding, per printer slot. A dual-nozzle printer
-// reports no tray while the other nozzle prints; keep that unit, not AMS 1.
-static uint8_t g_feedUnitId[MAX_ACTIVE_PRINTERS];
-static bool    g_feedUnitInit = false;
+// Unit (raw id << 8 | trayBase) last seen feeding, per printer slot. A dual-nozzle
+// printer reports no tray while the other nozzle prints; keep that unit, not AMS 1.
+static uint16_t g_feedUnit[MAX_ACTIVE_PRINTERS];
+static bool     g_feedUnitInit = false;
 
-static int8_t unitById(const AmsState& a, uint8_t id) {
+static uint16_t unitKey(const AmsUnit& u) { return (uint16_t)(u.id << 8 | u.trayBase); }
+
+static int8_t unitByKey(const AmsState& a, uint16_t key) {
   for (uint8_t i = 0; i < a.unitCount && i < AMS_MAX_UNITS; i++)
-    if (a.units[i].present && a.units[i].id == id) return (int8_t)i;
+    if (a.units[i].present && unitKey(a.units[i]) == key) return (int8_t)i;
   return -1;
+}
+
+// Unit holding tray `tid` of raw unit `id`.
+static int8_t unitOfTray(const AmsState& a, uint8_t id, uint8_t tid) {
+  return unitByKey(a, (uint16_t)(id << 8 | (tid / AMS_TRAYS_PER_UNIT) * AMS_TRAYS_PER_UNIT));
 }
 
 // Unit the column / AMS cells describe: the one feeding, else the one that fed
 // last, else the first present.
 static int8_t displayAmsUnit(const AmsState& a, uint8_t slot) {
-  if (!g_feedUnitInit) { memset(g_feedUnitId, 0xFF, sizeof(g_feedUnitId)); g_feedUnitInit = true; }
+  if (!g_feedUnitInit) { memset(g_feedUnit, 0xFF, sizeof(g_feedUnit)); g_feedUnitInit = true; }
   if (!a.present || a.unitCount == 0) return -1;
   int8_t u = -1;
   if (a.activeTray < AMS_MAX_TRAYS) {
     uint8_t t = a.activeTray / AMS_TRAYS_PER_UNIT;
     if (t < a.unitCount && a.units[t].present) u = (int8_t)t;
   } else if (a.activeTray == AMS_TRAY_OVERFLOW) {
-    u = unitById(a, a.ovUnitId);
+    u = unitOfTray(a, a.ovUnitId, a.ovTrayId);
   }
   if (slot < MAX_ACTIVE_PRINTERS) {
-    if (u >= 0) g_feedUnitId[slot] = a.units[u].id;
-    else if (a.activeTray == 255 && g_feedUnitId[slot] != 0xFF) u = unitById(a, g_feedUnitId[slot]);
+    if (u >= 0) g_feedUnit[slot] = unitKey(a.units[u]);
+    else if (a.activeTray == 255 && g_feedUnit[slot] != 0xFFFF) u = unitByKey(a, g_feedUnit[slot]);
   }
   if (u >= 0) return u;
   for (uint8_t i = 0; i < a.unitCount && i < AMS_MAX_UNITS; i++)
@@ -351,28 +360,28 @@ static void fillTray(CardTray& t, const AmsTray& src, bool active) {
   copyType(t.type, sizeof(t.type), src.present ? src.type : "");
   t.active  = active ? 1 : 0;
   t.remain  = src.present ? src.remain : -1;
+  t.grams   = amsTrayGrams(t.remain, src.weightG);
 }
 
 // Resolve one print.mapping entry, (unitId << 8) | trayId, against live AMS data.
 static void resolveMapEntry(const BambuState& s, uint16_t raw, CardChip& c) {
   const AmsState& a = s.ams;
   const uint8_t uid = (uint8_t)(raw >> 8), tid = (uint8_t)(raw & 0xFF);
-  c.known = 0; c.active = 0; c.color = dispSettings.textDimColor; c.remain = -1;
+  c.known = 0; c.active = 0; c.color = dispSettings.textDimColor; c.remain = -1; c.grams = -1;
   strlcpy(c.type, "?", sizeof(c.type));
-  for (uint8_t i = 0; i < a.unitCount && i < AMS_MAX_UNITS; i++) {
-    if (!a.units[i].present || a.units[i].id != uid) continue;
-    if (i < AMS_TRAY_UNITS && tid < AMS_TRAYS_PER_UNIT) {
-      const AmsTray& t = a.trays[i * AMS_TRAYS_PER_UNIT + tid];
-      if (!t.present) return;
-      c.known = 1; c.color = t.colorRgb565; c.remain = t.remain;
-      copyType(c.type, sizeof(c.type), t.type);
-      c.active = (a.activeTray == i * AMS_TRAYS_PER_UNIT + tid) ? 1 : 0;
-      return;
-    }
-    break;
+  const int8_t i = unitOfTray(a, uid, tid);
+  if (i >= 0 && i < AMS_TRAY_UNITS) {
+    const uint8_t idx = i * AMS_TRAYS_PER_UNIT + tid % AMS_TRAYS_PER_UNIT;
+    const AmsTray& t = a.trays[idx];
+    if (!t.present) return;
+    c.known = 1; c.color = t.colorRgb565; c.remain = t.remain; c.grams = amsTrayGrams(t.remain, t.weightG);
+    copyType(c.type, sizeof(c.type), t.type);
+    c.active = (a.activeTray == idx) ? 1 : 0;
+    return;
   }
   if (a.ovUnitId == uid && a.ovTrayId == tid && a.ovTray.present) {
     c.known = 1; c.color = a.ovTray.colorRgb565; c.remain = a.ovTray.remain;
+    c.grams = amsTrayGrams(a.ovTray.remain, a.ovTray.weightG);
     copyType(c.type, sizeof(c.type), a.ovTray.type);
     c.active = (a.activeTray == AMS_TRAY_OVERFLOW) ? 1 : 0;
   }
@@ -409,12 +418,13 @@ static uint16_t tempClr(float v, uint16_t scaleMax, uint16_t base) {
   return tempOverWarn(v, (float)scaleMax) ? dispSettings.warnColor : base;
 }
 
-// P1P/P1S/A1/A1 mini have no chamber sensor; they still send a placeholder
+// P1P/P1S/A1/A1 mini/A2L have no chamber sensor; they still send a placeholder
 // chamber_temper (5 on a live P1S), so the cell is gated by model, not value.
 static bool hasChamberSensor(const char* serial) {
   if (!serial || strlen(serial) < 3) return true;
   return !(strncmp(serial, "01P", 3) == 0 || strncmp(serial, "01S", 3) == 0 ||
-           strncmp(serial, "039", 3) == 0 || strncmp(serial, "030", 3) == 0);
+           strncmp(serial, "039", 3) == 0 || strncmp(serial, "030", 3) == 0 ||
+           strncmp(serial, "26A", 3) == 0);
 }
 
 static void snapBottom(CardFrame& f, const BambuState& s, const char* serial, uint8_t slot) {
@@ -472,11 +482,15 @@ static void snapAmsColumn(CardFrame& f, const BambuState& s, uint8_t slot) {
   // No unit to list; an external spool alone still earns the column.
   if (!own && !ov && !a.vtPresent) return;
   f.amsShow = 1;
+#if HAS_TOUCH_ZONES
+  if (own) f.amsUnitP1 = (uint8_t)(u + 1);
+#endif
   if (own || ov) {
     const AmsUnit& au = a.units[u];
     // Same device name the AMS page uses ("AMS A"); the generation badge has no
     // room in this column and is left to the page itself.
-    formatAmsDeviceLabel(f.amsLabel, sizeof(f.amsLabel),
+    if (!formatAmsSplitLabel(f.amsLabel, sizeof(f.amsLabel), a, (uint8_t)u))
+      formatAmsDeviceLabel(f.amsLabel, sizeof(f.amsLabel),
                          (uint8_t)(au.id < 26 ? au.id : u), au.id >= 128,
                          nullptr, 0);
     if (hasAmsHumidityPercent(au))   snprintf(f.amsHum, sizeof(f.amsHum), "%u%%", au.humidityRaw);
@@ -714,6 +728,41 @@ static void drawSlot(Cv& cv, const CardTray& t, const CardFrame& f,
   cv.text(buf, x + tx, cy + 1, FONT_CARD_LBL, fg, lgfx::textdatum_t::middle_left);
 }
 
+// Ready screen: per-unit bounding boxes of what was drawn, registered at the end.
+#if HAS_TOUCH_ZONES
+struct UnitBoxes {
+  int16_t x0[AMS_TRAY_UNITS], y0[AMS_TRAY_UNITS], x1[AMS_TRAY_UNITS], y1[AMS_TRAY_UNITS];
+  UnitBoxes() { for (uint8_t i = 0; i < AMS_TRAY_UNITS; i++) { x0[i] = y0[i] = INT16_MAX; x1[i] = y1[i] = INT16_MIN; } }
+  void add(uint8_t unitP1, int16_t x, int16_t y, int16_t w, int16_t h) {
+    if (!unitP1 || unitP1 > AMS_TRAY_UNITS) return;
+    const uint8_t u = unitP1 - 1;
+    x0[u] = std::min(x0[u], x); y0[u] = std::min(y0[u], y);
+    x1[u] = std::max<int16_t>(x1[u], x + w); y1[u] = std::max<int16_t>(y1[u], y + h);
+  }
+  // padX / padY widen the tap target past the drawn swatches.
+  void commit(int16_t padX, int16_t padY) const {
+    for (uint8_t u = 0; u < AMS_TRAY_UNITS; u++)
+      if (x0[u] < x1[u])
+        touchZoneSet(TZ_AMS_UNIT, u, x0[u] - padX, y0[u] - padY,
+                     x1[u] - x0[u] + 2 * padX, y1[u] - y0[u] + 2 * padY);
+  }
+};
+#else
+struct UnitBoxes {   // compiled out: no tap targets on this board
+  void add(uint8_t, int16_t, int16_t, int16_t, int16_t) {}
+  void commit(int16_t, int16_t) const {}
+};
+#endif
+
+// The listed AMS unit as a tap target (opens its detail screen).
+static void cardAmsZone(const CardFrame& f, int16_t x, int16_t y, int16_t w, int16_t h) {
+#if HAS_TOUCH_ZONES
+  if (f.amsUnitP1) touchZoneSet(TZ_AMS_UNIT, f.amsUnitP1 - 1, x, y, w, h);
+#else
+  (void)f; (void)x; (void)y; (void)w; (void)h;
+#endif
+}
+
 static void drawAmsColumn(Cv& cv, const CardFrame& f, const CardGeo& g) {
   const int16_t x = g.pad, w = g.amsColW;
   cv.text(f.amsLabel, x, g.amsHdrY, FONT_CARD_LBL, f.dim, lgfx::textdatum_t::top_left);
@@ -723,6 +772,7 @@ static void drawAmsColumn(Cv& cv, const CardFrame& f, const CardGeo& g) {
     const CardTray& t = (r < f.trayCount) ? f.trays[r] : f.ext;
     drawSlot(cv, t, f, x, g.amsRowY + r * g.amsRowH, w, g.amsRowH - 3);
   }
+  cardAmsZone(f, 0, g.amsHdrY, x + w + 6, g.amsRowY + rows * g.amsRowH - g.amsHdrY);
   int16_t rx = g.pad + g.amsColW + 6;
   cv.vline(rx, g.hdrRule + 8, g.botRuleAms - g.hdrRule - 16, f.track);
 }
@@ -742,6 +792,8 @@ static void drawAmsStrip(Cv& cv, const CardFrame& f, const CardGeo& g) {
     const CardTray& t = (r < f.trayCount) ? f.trays[r] : f.ext;
     drawSlot(cv, t, f, x0 + (n % cols) * slotW, g.stripY + dy + (n / cols) * rowH, slotW - 8, g.stripH);
   }
+  cardAmsZone(f, 0, g.stripLblY + dy, g.W,
+              g.stripY + dy + ((n + cols - 1) / cols - 1) * rowH + g.stripH - (g.stripLblY + dy));
 }
 
 
@@ -790,7 +842,7 @@ static void drawBottom(Cv& cv, const CardFrame& f, const CardGeo& g, int16_t rul
     const int16_t rowH = cv.S(22), listTop = rule + g.cellLblOff + cv.S(22);
     if (!f.chipMore && f.chipCount * rowH <= yMax - listTop + rowH / 2) {
       cv.useFont(FONT_BODY);
-      const int16_t pctW = cv.width("100%");
+      const int16_t pctW = cv.width(filamentLeftWidest());
       // Bar starts after the longest name, but keeps at least 40 px.
       int16_t typeW = 0;
       for (uint8_t i = 0; i < f.chipCount; i++) typeW = std::max<int16_t>(typeW, cv.width(f.chips[i].type));
@@ -810,7 +862,7 @@ static void drawBottom(Cv& cv, const CardFrame& f, const CardGeo& g, int16_t rul
         if (c.known && c.remain >= 0) {
           const int16_t fw = (int16_t)((int32_t)barW * (c.remain > 100 ? 100 : c.remain) / 100);
           if (fw >= bh) cv.rrect(barX, cy - bh / 2, fw, bh, bh / 2, c.color == f.bg ? f.txt : c.color);
-          snprintf(buf, sizeof(buf), "%d%%", c.remain);
+          formatFilamentLeft(buf, sizeof(buf), c.remain, c.grams);
         } else {
           strlcpy(buf, "--", sizeof(buf));
         }
@@ -824,8 +876,8 @@ static void drawBottom(Cv& cv, const CardFrame& f, const CardGeo& g, int16_t rul
     const int16_t moreW = cv.width("+8") + 8;
     for (uint8_t i = 0; i < f.chipCount; i++) {
       const CardChip& c = f.chips[i];
-      char pct[6] = "";
-      if (c.known && c.remain >= 0) snprintf(pct, sizeof(pct), "%d%%", c.remain);
+      char pct[8] = "";
+      if (c.known && c.remain >= 0) formatFilamentLeft(pct, sizeof(pct), c.remain, c.grams);
       cv.useFont(FONT_CARD_LBL);
       const int16_t pw = pct[0] ? cv.width(pct) + 4 : 0;
       cv.useFont(FONT_BODY);
@@ -864,6 +916,7 @@ static void drawBottom(Cv& cv, const CardFrame& f, const CardGeo& g, int16_t rul
       const CardTray& t = (r < f.trayCount) ? f.trays[r] : f.ext;
       drawSlot(cv, t, f, x0 + n * slotW, y, slotW - 6, h);
     }
+    cardAmsZone(f, 0, top, g.W, y + h - top);
   }
   // One row: each cell gets what its label/value needs plus an even share of
   // the slack, so a "250" next to "33" no longer runs into it. Grid: equal.
@@ -1300,7 +1353,7 @@ static bool drawIdleList(Cv& cv, const CardFrame& f, int16_t x0, int16_t xr, int
   if (!n) return false;
   const int16_t avail = yLimit - y, colGap = cv.S(14), textX = cv.S(19);
   cv.useFont(FONT_CARD_LBL);
-  const int16_t pctW = cv.width("100%") + 6;
+  const int16_t pctW = cv.width(filamentLeftWidest()) + 6;
   uint8_t cols = 0, rows = 0;
   int16_t cw = 0;
   for (uint8_t c = 1; c <= 3 && !cols; c++) {        // fewest columns whose rows fit
@@ -1324,8 +1377,14 @@ static bool drawIdleList(Cv& cv, const CardFrame& f, int16_t x0, int16_t xr, int
     const int16_t cx = x0 + (k % cols) * (cw + colGap), top = y + (k / cols) * rowH;
     const int16_t cy = top + cv.S(8);
     const bool known = t.present && t.remain >= 0;
+#if HAS_TOUCH_ZONES
+    // Per row: one unit's trays can sit in different columns here.
+    if (t.unitP1)
+      touchZoneSet(TZ_AMS_TRAY, (uint8_t)(((t.unitP1 - 1) << 5) | (k & 31)),
+                   cx - colGap / 2, top, cw + colGap, rowH);
+#endif
     CardChip c = {};
-    c.color = t.color; c.known = t.present; c.active = t.active; c.remain = t.remain;
+    c.color = t.color; c.known = t.present; c.active = t.active; c.remain = t.remain; c.grams = t.grams;
     drawChipDot(cv, cx + cv.S(7), cy, c, f);
     const int16_t tx = cx + textX;
     cv.useFont(FONT_BODY);
@@ -1333,7 +1392,7 @@ static bool drawIdleList(Cv& cv, const CardFrame& f, int16_t x0, int16_t xr, int
     cv.text(buf, tx, cy + 1, FONT_BODY, t.active ? f.txt : f.dim, lgfx::textdatum_t::middle_left);
     if (!known) continue;
     if (pct) {
-      snprintf(buf, sizeof(buf), "%d%%", t.remain);
+      formatFilamentLeft(buf, sizeof(buf), t.remain, t.grams);
       cv.text(buf, cx + cw, cy + 1, FONT_CARD_LBL, f.dim, lgfx::textdatum_t::middle_right);
     }
     idleBar(cv, f, t, cx + textX, top + rowH - cv.S(5), cw - textX, cv.S(3));
@@ -1357,6 +1416,7 @@ static bool drawIdleColumns(Cv& cv, const CardFrame& f, int16_t x0, int16_t xr, 
   if (w < cv.S(22) || h < cv.S(14)) return false;
   char buf[12];
   int16_t x = x0;
+  UnitBoxes ub;
   for (uint8_t k = 0; k < n; k++) {
     const CardTray& t = f.sw[idx[k]];
     if (k) {
@@ -1380,8 +1440,10 @@ static bool drawIdleColumns(Cv& cv, const CardFrame& f, int16_t x0, int16_t xr, 
     cv.useFont(FONT_CARD_LBL);
     fitText(cv, buf, sizeof(buf), t.present && t.type[0] ? t.type : "--", w + gap - 1);
     cv.text(buf, x + w / 2, y + h + cv.S(3), FONT_CARD_LBL, t.active ? f.txt : f.dim, lgfx::textdatum_t::top_center);
+    ub.add(t.unitP1, x, y, w, h + lblH);
     x += w;
   }
+  ub.commit(gap / 2, 4);
   return true;
 }
 
@@ -1389,10 +1451,22 @@ static void sceneIdle(Cv& cv, const CardFrame& f, const CardGeo& g) {
   g_colon.w = 0;
   drawHeader(cv, f, g);
   const int16_t x0 = g.pad, xr = g.W - g.pad;
-  cv.text(f.head, x0, g.idleHeadCy, FONT_LARGE, f.headColor, lgfx::textdatum_t::middle_left);
+  // Landscape: the big clock sits at the right; text gets the space left of it.
+  int16_t textW = xr - x0;
+  if (g.idleClockRight == 1 && f.clock[0]) {
+    cv.useFont(FONT_CARD_NUM);
+    int16_t clkW = cv.width(f.clock);
+    if (f.ampm[0]) { cv.useFont(FONT_CARD_LBL); clkW += cv.width(f.ampm) + 4; }
+    textW = std::max<int16_t>(cv.S(60), xr - clkW - cv.S(8) - x0);
+  }
+  char head[sizeof(f.head)];
+  strlcpy(head, f.head, sizeof(head));
+  cv.useFont(FONT_LARGE);
+  if (cv.width(head) > textW && !strcmp(head, "Print complete")) strlcpy(head, "Complete", sizeof(head));
+  cv.text(head, x0, g.idleHeadCy, FONT_LARGE, f.headColor, lgfx::textdatum_t::middle_left);
   char buf[64];
   cv.useFont(FONT_BODY);
-  fitText(cv, buf, sizeof(buf), f.job, g.idleClockRight == 1 ? cv.S(170) : xr - x0);
+  fitText(cv, buf, sizeof(buf), f.job, textW);
   cv.text(buf, x0, g.idleSubCy, FONT_BODY, f.dim, lgfx::textdatum_t::middle_left);
   if (f.clock[0]) {
     if (g.idleClockRight == 2) {                     // square: small clock beside the headline
@@ -1426,6 +1500,7 @@ static void sceneIdle(Cv& cv, const CardFrame& f, const CardGeo& g) {
     }
     int16_t x = x0, y = g.idleAmsY;
     const int16_t gap = cv.S(4), htW = cv.S(22);
+    UnitBoxes ub;
     for (uint8_t i = 0; i < f.swCount; i++) {
       const CardTray& t = f.sw[i];
       // Width of the block starting here (one unit, or the "HT" label + HT swatches).
@@ -1451,8 +1526,10 @@ static void sceneIdle(Cv& cv, const CardFrame& f, const CardGeo& g) {
       } else {
         cv.rrectOutline(x, y, s, s, 4, f.dim);
       }
+      ub.add(t.unitP1, x, y, s, s);
       x += s + gap;
     }
+    ub.commit(gap, 12);   // swatches are small: a generous band around each unit
   }
   drawBottom(cv, f, g, g.idleBotRule);
 }
@@ -1476,6 +1553,7 @@ static void fillTile(CardAmsTile& t, const AmsTray& src, bool active, const char
   t.color   = src.colorRgb565;
   t.active  = active ? 1 : 0;
   t.remain  = src.present ? src.remain : -1;
+  t.grams   = amsTrayGrams(t.remain, src.weightG);
   char buf[16];
   strlcpy(buf, src.present ? src.type : "", sizeof(buf));
   if (char* sp = strchr(buf, ' ')) *sp = '\0';   // "PLA Matte" -> "PLA": a tile is ~30 px wide
@@ -1551,6 +1629,7 @@ static uint8_t buildAmsBoxes(const AmsState& a, CardAmsBox* out, uint8_t cap) {
       const uint8_t model = amsModelForUnitId(a, au.id);
       const char* badge = amsModelBadge(model);
       if (badge) strlcpy(b.model, badge, sizeof(b.model));
+      const bool split = formatAmsSplitLabel(b.label, sizeof(b.label), a, u);
       unitEnv(b.env, sizeof(b.env), au);
       b.humPct = hasAmsHumidityPercent(au) ? (int8_t)au.humidityRaw : (int8_t)-1;
       b.humLvl = au.humidity;
@@ -1563,7 +1642,8 @@ static uint8_t buildAmsBoxes(const AmsState& a, CardAmsBox* out, uint8_t cap) {
       if (b.n > AMS_TRAYS_PER_UNIT) b.n = AMS_TRAYS_PER_UNIT;
       for (uint8_t t = 0; t < b.n; t++) {
         const uint8_t idx = u * AMS_TRAYS_PER_UNIT + t;
-        const char slot[4] = { letter, (char)('1' + t), 0, 0 };
+        char slot[4] = { letter, (char)('1' + t), 0, 0 };
+        if (split) snprintf(slot, sizeof(slot), "%u", (unsigned)(uint8_t)(au.trayBase + t + 1));
         fillTile(b.t[t], a.trays[idx], a.activeTray == idx, slot);
       }
     }
@@ -1811,14 +1891,14 @@ static void drawAmsTile(Cv& cv, const CardAmsTile& t, const CardFrame& f,
   cv.useFont(tf);
   fitText(cv, buf, sizeof(buf), type, w - 2);
   cv.text(buf, x + w / 2, ty + cv.S(4), tf, ink, lgfx::textdatum_t::top_center);
-  char pct[6];
-  if (t.remain >= 0) snprintf(pct, sizeof(pct), "%d", t.remain);
-  else strlcpy(pct, "--", sizeof(pct));
-  // Sized for the widest value ("100") so every tile of a grid shares one face.
+  char pct[8];
+  formatFilamentLeft(pct, sizeof(pct), t.remain, t.grams, false);
+  // Sized for the widest value ("100" / "1000g") so every tile of a grid shares one face.
+  const char* widest = filamentLeftWidest(false);
   FontID pf = th >= cv.S(60) ? FONT_LARGE : FONT_BODY;
   cv.useFont(pf);
-  if (cv.width("100") > w - cv.S(6)) { pf = FONT_BODY; cv.useFont(pf); }
-  if (cv.width("100") > w - cv.S(6) || th < cv.S(36)) pf = FONT_CARD_LBL;
+  if (cv.width(widest) > w - cv.S(6)) { pf = FONT_BODY; cv.useFont(pf); }
+  if (cv.width(widest) > w - cv.S(6) || th < cv.S(36)) pf = FONT_CARD_LBL;
   cv.text(pct, x + w / 2, ty + th - cv.S(4), pf, ink, lgfx::textdatum_t::bottom_center);
 }
 
@@ -2096,6 +2176,10 @@ static bool present(bool force) {
     Cv cv{full, 0, 0, FONT_NONE};
     cv.k = g.k;
     full->fillSprite(g_mem->cur.bg);
+#if HAS_TOUCH_ZONES
+    touchZonesClearId(TZ_AMS_UNIT);   // the scene re-registers what it lists
+    touchZonesClearId(TZ_AMS_TRAY);
+#endif
     drawScene(cv, g_mem->cur, g);
     full->pushSprite(&tft, 0, 0);
 #if CARD_BAND_RENDER
@@ -2352,6 +2436,8 @@ bool cardSkinActive() {
   return dispSettings.cardStyle == 1;
 }
 
+bool cardAmsPageShown() { return g_amsShown; }
+
 bool cardAmsPeekToggle(const BambuState& s) {
   if (!cardSkinActive()) return false;
   if (g_peek) { g_peek = false; return false; }      // tapping out continues the cycle
@@ -2475,6 +2561,9 @@ bool drawCardIdle(PrinterSlot& p, bool force) {
     for (uint8_t t = 0; t < n && f.swCount < cap; t++) {
       uint8_t idx = u * AMS_TRAYS_PER_UNIT + t;
       fillTray(f.sw[f.swCount], a.trays[idx], a.activeTray == idx);
+#if HAS_TOUCH_ZONES
+      f.sw[f.swCount].unitP1 = (uint8_t)(u + 1);
+#endif
       f.sw[f.swCount++].mark = 'x';
     }
   }
@@ -2487,6 +2576,9 @@ bool drawCardIdle(PrinterSlot& p, bool force) {
     if (u < AMS_TRAY_UNITS) {
       uint8_t idx = u * AMS_TRAYS_PER_UNIT;
       fillTray(c, a.trays[idx], a.activeTray == idx);
+#if HAS_TOUCH_ZONES
+      c.unitP1 = (uint8_t)(u + 1);
+#endif
     } else if (a.ovUnitId == a.units[u].id && a.ovTray.present) {
       fillTray(c, a.ovTray, a.activeTray == AMS_TRAY_OVERFLOW);   // 5th+ unit: only its feeding tray is kept
     } else {

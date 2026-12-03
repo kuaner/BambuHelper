@@ -6,6 +6,8 @@
 void p4WebInitialize(const P4UiSettings& settings);
 #endif
 
+#include <HTTP_Method.h>
+void onG(const char* uri, HTTPMethod method, void (*handler)());
 void initWebServer();
 void handleWebServer();
 

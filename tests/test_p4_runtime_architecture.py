@@ -19,6 +19,21 @@ class P4RuntimeArchitectureTests(unittest.TestCase):
             self.assertIn("MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT", allocation)
             self.assertNotIn("MALLOC_CAP_SPIRAM", allocation)
 
+    def test_p4_portal_routes_share_the_pin_and_upload_guards(self):
+        web = (ROOT / "src/web_server.cpp").read_text()
+        routes = web[web.index("void initWebServer()"):web.index("void handleWebServer()")]
+        camera = (ROOT / "src/p4_camera_service.cpp").read_text()
+        camera = camera[camera.index("void registerP4CameraRoutes()"):camera.index("void startP4CameraService()")]
+        for path in ("credentials", "capture", "status", "automatic"):
+            self.assertIn(f'onG("/camera/{path}"', camera)
+        self.assertNotIn("server.on(", camera)
+        for path in ("/debug", "/screen.bmp", "/cloud/diagnostics", "/wifi/scan", "/display/ams"):
+            self.assertIn(f'onG("{path}"', routes)
+        for path in ("/settings/import", "/ota/upload"):
+            self.assertIn(f'onGU("{path}"', routes)
+        self.assertIn('server.on("/status", HTTP_GET, handleStatus)', routes)
+        self.assertIn("registerP4CameraRoutes();", routes)
+
     def test_all_task_control_blocks_use_internal_memory(self):
         mqtt = (ROOT / "src/p4_mqtt_worker.cpp").read_text()
         allocation = mqtt[mqtt.index("StaticTask_t* control ="):mqtt.index("if (!control)")]
