@@ -748,7 +748,9 @@ static bool tryCard(bool (*draw)(PrinterSlot&, bool), PrinterSlot& p) {
 static bool clockFullBright = false;
 
 void setScreenState(ScreenState state) {
-  if (state != SCREEN_CLOCK) manualClockStandby = false;
+  // A sign-in request can temporarily cover a manually parked P4. Returning
+  // to the clock must preserve its wake-by-touch behavior during a print.
+  if (state != SCREEN_CLOCK && state != SCREEN_PORTAL_PIN) manualClockStandby = false;
   if (state != SCREEN_CLOCK) clockFullBright = false;
   currentScreen = state;
 }
@@ -769,7 +771,7 @@ void enterManualClockStandby() {
 }
 
 bool isManualClockStandby() {
-  return manualClockStandby;
+  return currentScreen == SCREEN_CLOCK && manualClockStandby;
 }
 
 void leaveManualClockStandby() {
