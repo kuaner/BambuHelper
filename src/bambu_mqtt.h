@@ -12,6 +12,9 @@ struct MqttDiag {
   uint32_t messagesRx;      // total MQTT messages received
   uint32_t freeHeap;        // heap at last attempt
   uint32_t pushallTotal;    // all pushall requests sent since boot
+#if defined(BOARD_IS_WS_P4_7B)
+  uint32_t reportReconnects; // sessions reopened after an unanswered status probe
+#endif
   uint16_t recoveryPrint;    // recovery: core print data stale
   uint16_t recoveryConnDead; // recovery: connection dead during print
   uint16_t recoveryFinish;   // recovery: stale FINISH state

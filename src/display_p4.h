@@ -13,7 +13,7 @@ struct P4DashboardView {
   bool cameraChosen = false;
   bool amsManual = false;
 };
-enum class P4Action { None, NextPrinter };
+enum class P4Action { None, NextPrinter, ClockStandby };
 P4Action p4DashboardGesture(P4DashboardView& view, const BambuState& state,
                             p4ui::Gesture gesture, p4ui::Point origin);
 uint16_t accentP4(const BambuState& state);
@@ -26,6 +26,8 @@ void followP4ActiveAms(P4DashboardView& view,const AmsState& ams);
 void drawP4Dashboard(lgfx::LovyanGFX& canvas, const PrinterSlot& printer,
                      const P4DashboardView& view, time_t now, const char* deviceIp,
                      bool networkOnline, uint32_t progressPhase = 0);
+void drawP4ClockPrintStatus(lgfx::LovyanGFX& canvas, const PrinterSlot& printer, time_t now);
+void resetP4ClockPrintStatus();
 // Integration owns screen eligibility, input capture and redraw scheduling.
 bool p4DashboardActive();
 bool handleP4DashboardTouch();

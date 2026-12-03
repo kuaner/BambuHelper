@@ -8,7 +8,7 @@
 struct P4UiStatus {
   uint8_t screen = 0, page = 0, amsPage = 0;
   uint32_t loopStackMin = 0;
-  bool dashboard = false, nightBlackout = false, cameraImage = false;
+  bool dashboard = false, nightBlackout = false, cameraImage = false, manualStandby = false;
   uint8_t slot = 0;
 };
 

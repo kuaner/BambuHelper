@@ -3,6 +3,7 @@
 #include <Arduino.h>
 #include "bambu_state.h"
 #include "bambu_mqtt.h"
+#include "p4_mqtt_report_recovery.h"
 #include <WiFiClientSecure.h>
 class MqttRxClient;
 class PubSubClient;
@@ -14,6 +15,7 @@ struct MqttConn {
   MqttRxClient* io = nullptr;
   PubSubClient* mqtt = nullptr;
   MqttDiag diag{};
+  P4MqttReportRecovery reportRecovery;
   unsigned long lastReconnectAttempt = 0;
   unsigned long lastPushallRequest = 0;
   uint32_t pushallSeqId = 0;
@@ -36,7 +38,7 @@ struct MqttConn {
   uint32_t hmsBaselineOpenMs = 0;   // window age cap; see the close rule
 #endif
 };
-void initConnSlot(uint8_t slot);
+bool initConnSlot(uint8_t slot);
 void handleConn(MqttConn& conn);
 void releaseClients(MqttConn& conn);
 bool requestPushall(MqttConn& conn, uint8_t reason);

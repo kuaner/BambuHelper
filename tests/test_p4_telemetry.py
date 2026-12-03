@@ -1,14 +1,26 @@
-"""Exercise nozzle metadata merging with the real ArduinoJson implementation."""
+"""Exercise P4 telemetry and report recovery with the real ArduinoJson implementation."""
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 import unittest
 ROOT = Path(__file__).resolve().parents[1]
-JSON_INCLUDE = ROOT / '.pio/libdeps/ws_p4_lcd_7b_rev1/ArduinoJson/src'
+JSON_INCLUDE = next((ROOT / '.pio/libdeps').glob('ws_p4_lcd_7b*/ArduinoJson/src'), None)
 
+@unittest.skipUnless(shutil.which('c++') and JSON_INCLUDE, 'Build P4 first')
 class P4TelemetryTests(unittest.TestCase):
-    @unittest.skipUnless(shutil.which('c++') and JSON_INCLUDE.exists(), 'Build P4 first')
+    def run_probe(self, source, output):
+        subprocess.run(['c++', '-std=c++17', '-DBOARD_IS_WS_P4_7B=1',
+            '-DARDUINOJSON_ENABLE_ARDUINO_STRING=0', '-DARDUINOJSON_ENABLE_ARDUINO_STREAM=0',
+            '-DARDUINOJSON_ENABLE_ARDUINO_PRINT=0', '-DARDUINOJSON_ENABLE_PROGMEM=0',
+            '-I', str(ROOT/'tools/p4_preview/stubs'), '-I', str(JSON_INCLUDE),
+            '-I', str(ROOT/'include'), '-I', str(ROOT/'src'), str(source), '-o', str(output)], check=True)
+        subprocess.run([str(output)], check=True, timeout=10)
+
+    def test_silent_subscription_and_next_print(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_probe(ROOT/'tests/p4_mqtt_report_recovery_test.cpp', Path(tmp)/'probe')
+
     def test_nozzle_metadata_is_keyed_by_extruder_and_retained_on_delta(self):
         source = r'''
 #include "p4_telemetry.h"
@@ -31,11 +43,6 @@ int main() {
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp)
             (p/'probe.cpp').write_text(source)
-            subprocess.run(['c++','-std=c++17','-DBOARD_IS_WS_P4_7B=1',
-                '-DARDUINOJSON_ENABLE_ARDUINO_STRING=0','-DARDUINOJSON_ENABLE_ARDUINO_STREAM=0',
-                '-DARDUINOJSON_ENABLE_ARDUINO_PRINT=0','-DARDUINOJSON_ENABLE_PROGMEM=0',
-                '-I',str(ROOT/'tools/p4_preview/stubs'),'-I',str(JSON_INCLUDE),
-                '-I',str(ROOT/'include'),'-I',str(ROOT/'src'),str(p/'probe.cpp'),'-o',str(p/'probe')],check=True)
-            subprocess.run([str(p/'probe')],check=True)
+            self.run_probe(p/'probe.cpp', p/'probe')
 
 if __name__=='__main__': unittest.main()

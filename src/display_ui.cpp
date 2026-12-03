@@ -174,6 +174,7 @@ static uint8_t sanitizeRotation(uint8_t r) {
 
 static ScreenState currentScreen = SCREEN_SPLASH;
 static ScreenState prevScreen = SCREEN_SPLASH;
+static bool manualClockStandby = false;
 static bool forceRedraw = true;
 static unsigned long lastDisplayUpdate = 0;
 #if defined(BOARD_IS_WS_P4_7B)
@@ -617,7 +618,7 @@ static void resetActiveClockCache() {
   // pongClock setting or the real clock repaints blank after a screen clear.
   resetClock();
 #else
-  if (dispSettings.pongClock) resetPongClock();
+  if (dispSettings.pongClock && !isManualClockStandby()) resetPongClock();
   else resetClock();
 #endif
 }
@@ -683,11 +684,25 @@ static bool tryCard(bool (*draw)(PrinterSlot&, bool), PrinterSlot& p) {
 }
 
 void setScreenState(ScreenState state) {
+  if (state != SCREEN_CLOCK) manualClockStandby = false;
   currentScreen = state;
 }
 
 ScreenState getScreenState() {
   return currentScreen;
+}
+
+void enterManualClockStandby() {
+  manualClockStandby = true;
+  setScreenState(SCREEN_CLOCK);
+}
+
+bool isManualClockStandby() {
+  return manualClockStandby;
+}
+
+void leaveManualClockStandby() {
+  manualClockStandby = false;
 }
 
 // ---------------------------------------------------------------------------
@@ -6065,7 +6080,7 @@ void updateDisplay() {
     }
   }
   // Pong clock runs at ~50fps, independent of display refresh
-  if (currentScreen == SCREEN_CLOCK && dispSettings.pongClock) {
+  if (currentScreen == SCREEN_CLOCK && dispSettings.pongClock && !isManualClockStandby()) {
     tickPongClock();
     markFrameDirty();
   }
@@ -6259,7 +6274,7 @@ void updateDisplay() {
       // setting is simply ignored and the watch-face clock always draws.
       drawClock();
 #else
-      if (!dispSettings.pongClock) drawClock();
+      if (!dispSettings.pongClock || isManualClockStandby()) drawClock();
       // Pong clock is ticked before the throttle (above)
 #endif
       break;
@@ -6329,6 +6344,16 @@ void screenCaptureEnd() {
   tft_ptr = g_shotPrev;
   delete g_shot;
   g_shot = nullptr;
+#if defined(BOARD_IS_WS_P4_7B)
+  if (p4DashboardActive()) {
+    // The screenshot was drawn to a separate sprite. Do not clear the real
+    // panel after the copy: flushFrame() runs before the next dashboard draw
+    // and would otherwise show a blank frame on every capture.
+    forceRedraw = true;
+    lastDisplayUpdate = 0;
+    return;
+  }
+#endif
   triggerDisplayTransition();      // caches now describe the sprite, not the panel
   lastDisplayUpdate = 0;
 }

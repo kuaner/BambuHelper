@@ -718,6 +718,9 @@ static void handleStatus() {
   doc["connected"] = st.connected;
   doc["configured"] = isPrinterConfigured(slot);
   doc["state"] = st.gcodeState;
+#if defined(BOARD_IS_WS_P4_7B)
+  doc["awaiting_print_status"] = st.awaitingPrintStatus;
+#endif
   // "Connected but no data": broker accepted us but zero messages have arrived
   // 20s after connecting. Means a wrong serial (topic never matches) or the
   // printer is powered off - both look identical from the broker's side.
@@ -913,6 +916,8 @@ static void handleDebug() {
     p["last_update_age_s"] = st.lastUpdate > 0 ? (now - st.lastUpdate) / 1000UL : 0;
     p["last_print_data_age_s"] = st.lastPrintDataMs > 0 ? (now - st.lastPrintDataMs) / 1000UL : 0;
 #if defined(BOARD_IS_WS_P4_7B)
+    p["awaiting_print_status"] = st.awaitingPrintStatus;
+    p["report_reconnects"] = d.reportReconnects;
     p["ams_units"] = st.ams.unitCount;
     p["ams_tray_units"] = st.ams.trayUnitCount;
     p["ams_active_tray"] = st.ams.activeTray;
@@ -1027,7 +1032,12 @@ static void handleDebug() {
   doc["free_psram"] = ESP.getFreePsram();
   doc["min_heap"] = ESP.getMinFreeHeap();
   doc["loop_stack_min_bytes"] = uint32_t(ui.loopStackMin) * sizeof(StackType_t);
-  doc["screen"] = getScreenState() == SCREEN_AMS ? "ams" : "status";
+  switch (ui.screen) {
+    case SCREEN_CLOCK: doc["screen"] = ui.manualStandby ? "manual_clock" : "clock"; break;
+    case SCREEN_OFF:   doc["screen"] = "off"; break;
+    case SCREEN_AMS:   doc["screen"] = "ams"; break;
+    default:           doc["screen"] = "status"; break;
+  }
 #endif
   {
     // Settings-storage pressure. free_entries overcounts (erased-but-not-yet-

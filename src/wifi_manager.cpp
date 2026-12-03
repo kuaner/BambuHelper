@@ -13,6 +13,7 @@
 #include <esp_heap_caps.h>
 #include <atomic>
 #if defined(BOARD_IS_WS_P4_7B)
+#include "p4_wifi_reboot_policy.h"
 static void beginStaConnectAttempt();
 static void stopAP();
 static P4UiSettings wifiSettings;
@@ -34,6 +35,7 @@ static uint8_t reconnectAttempts = 0;
 static unsigned long fakeOnlineSince = 0;   // status=connected but no lease
 static uint8_t fakeOnlineForces = 0;        // forced reconnects in that state
 static unsigned long noIpSince = 0;         // any state, no lease at all
+static bool hadIpSinceBoot = false;        // distinguish a lost link from failed initial setup
 #endif
 static unsigned long lastStaProbe = 0;
 static unsigned long probeStartTime = 0;
@@ -92,6 +94,11 @@ static void onStaEvent(arduino_event_id_t event, arduino_event_info_t info) {
   switch (event) {
     case ARDUINO_EVENT_WIFI_STA_CONNECTED:
       staAssociated = true;
+#if defined(BOARD_IS_WS_P4_7B)
+      Serial.printf("[wifi-event] associated channel=%u auth=%u\n",
+                    unsigned(info.wifi_sta_connected.channel),
+                    unsigned(info.wifi_sta_connected.authmode));
+#endif
       break;
     case ARDUINO_EVENT_WIFI_STA_GOT_IP:
       staLastReason = 0;
@@ -103,6 +110,12 @@ static void onStaEvent(arduino_event_id_t event, arduino_event_info_t info) {
       break;
     case ARDUINO_EVENT_WIFI_STA_DISCONNECTED: {
       uint8_t r = info.wifi_sta_disconnected.reason;
+#if defined(BOARD_IS_WS_P4_7B)
+      // Capture the event when it happens, before a later retry overwrites the
+      // reason. The event supplies RSSI without a synchronous Hosted RPC.
+      Serial.printf("[wifi-event] disconnected reason=%u rssi=%d\n",
+                    unsigned(r), int(info.wifi_sta_disconnected.rssi));
+#endif
       if (r == WIFI_REASON_ASSOC_LEAVE) break;  // our own disconnect() calls
       staLastReason = r;
       if (r == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT || r == WIFI_REASON_HANDSHAKE_TIMEOUT ||
@@ -540,6 +553,7 @@ void refreshWiFiConnection() {
 #if defined(BOARD_IS_WS_P4_7B)
 void p4WifiServiceOnline() {
   // Called by the Wi-Fi owner after GOT_IP. No display wait or NVS work here.
+  hadIpSinceBoot = true;
   disconnectTime = 0;
   reconnectAttempts = 0;
   lastReconnectAttempt = 0;
@@ -554,15 +568,16 @@ void p4WifiServiceOnline() {
 #endif
 
 #if defined(BOARD_IS_WS_P4_7B)
-// Last resort for a dead coprocessor link: nothing has produced an IP for a
-// long stretch through both offline reconnects and fake-online rebuilds, and
-// phase-3 attempts have actually been running. A hosted link that far gone
-// does not come back on its own — rebooting reproduces the power-cycle
-// recovery. Never during an OTA transfer.
+// Last resort after a sustained loss of IP and multiple phase-3 retries. A
+// link that worked earlier in this boot can be recovered sooner; initial
+// setup failures retain the longer window. Never during an OTA transfer.
 void checkP4LinkDeadReboot() {
-  if (!noIpSince || millis() - noIpSince < P4_LINK_DEAD_REBOOT_MS) return;
-  if (reconnectAttempts < WIFI_BACKOFF_PHASE3_START + P4_LINK_DEAD_REBOOT_MIN_ATTEMPTS) return;
-  if (isOtaAutoInProgress()) return;
+  static constexpr P4WifiRebootPolicy policy{
+    P4_LOST_LINK_REBOOT_MS, P4_LINK_DEAD_REBOOT_MS,
+    WIFI_BACKOFF_PHASE3_START + P4_LINK_DEAD_REBOOT_MIN_ATTEMPTS
+  };
+  if (!noIpSince || !policy.due(millis() - noIpSince, reconnectAttempts,
+                                hadIpSinceBoot, isOtaAutoInProgress())) return;
   Serial.printf("WiFi: no IP for %lus after %u reconnect attempts — rebooting to recover the hosted link\n",
                 (unsigned long)((millis() - noIpSince) / 1000), reconnectAttempts);
   Serial.flush();
@@ -637,7 +652,9 @@ void handleWiFi() {
     return;
   }
   fakeOnlineSince = 0;
-  fakeOnlineForces = 0;
+  // Keep the escalation count across our own disconnect/begin cycle. Only a
+  // successfully acquired IP proves that the connected-without-IP condition
+  // has recovered; clearing here can prevent the transport rebuild forever.
   if (!noIpSince) noIpSince = millis();
   if (!disconnectTime) {
     disconnectTime = millis();

@@ -1,6 +1,7 @@
 // Synthetic data only. Uses the actual firmware renderer, PNG decoder and fonts.
 #include "display_p4.h"
 #include "p4_camera_service.h"
+#include "p4_frame_damage.h"
 #include "settings.h"
 #include "fonts.h"
 #include <cassert>
@@ -41,6 +42,9 @@ int main(int argc,char** argv) {
   s.ams.vtPresent=true; snprintf(s.ams.vtType,sizeof(s.ams.vtType),"PLA");
   P4DashboardView v;
   assert(!v.showCamera);
+  assert(p4DashboardGesture(v, s, p4ui::Gesture::Tap,
+                            {p4ui::CLOCK_STANDBY_X, 38}) == P4Action::ClockStandby);
+  assert(v.page == -1);
   {
     bool live=false,chosen=false; uint32_t seen=0;
     followP4CameraDefault(live,chosen,seen,1,false);
@@ -63,6 +67,36 @@ int main(int argc,char** argv) {
   };
   using namespace p4ui;
   render("dashboard-camera");
+  {
+    // Exercise the real LovyanGFX clipping path used on the panel. A sequence
+    // of partial copies must match a full frame at either display rotation.
+    for (int rotation : {0, 2}) {
+      lgfx::LGFX_Sprite panel;
+      panel.setColorDepth(16); assert(panel.createSprite(1024,600));
+      panel.setRotation(rotation);
+      frame.pushSprite(&panel, 0, 0);
+      const auto* pixels = static_cast<const uint16_t*>(frame.getBuffer());
+      std::vector<uint16_t> old(pixels, pixels + 1024 * 600);
+      auto verify = [&] {
+        pixels = static_cast<const uint16_t*>(frame.getBuffer());
+        p4FrameDamage(old.data(), pixels, 1024, 600, [&](int x, int y, int w, int h) {
+          panel.setClipRect(x, y, w, h);
+          frame.pushSprite(&panel, 0, 0);
+        });
+        panel.clearClipRect();
+        for (int y = 0; y < 600; ++y) for (int x = 0; x < 1024; ++x)
+          assert(panel.readPixel(x, y) == frame.readPixel(x, y));
+        std::copy_n(pixels, old.size(), old.begin());
+      };
+      s.progress = 53; s.bedTemp = 61; v.showCamera = false;
+      drawP4Dashboard(frame,p,v,1792937820,"192.0.2.30",true,320);
+      verify();
+      s.progress = 52; s.bedTemp = 60; v.showCamera = true;
+      drawP4Dashboard(frame,p,v,1792937760,"192.0.2.30",true);
+      verify();
+      panel.deleteSprite();
+    }
+  }
   std::vector<uint16_t> cameraPage(1024 * 600);
   frame.readRect(0, 0, 1024, 600, cameraPage.data());
   p4DashboardGesture(v, s, p4ui::Gesture::Tap, {180, 200});
@@ -132,6 +166,7 @@ int main(int argc,char** argv) {
   p4DashboardGesture(v,s,Gesture::Left,{600,450}); assert(v.amsPage==2); render("external-spool");
   p4DashboardGesture(v,s,Gesture::Tap,{600,110}); assert(v.page==2); render("detail-device");
   p4DashboardGesture(v,s,Gesture::Tap,{840,110}); assert(v.page==3); render("detail-alerts-empty");
+  p4UiSettings.dispSettings.hmsEnabled=true;
   s.printError=0x03008007; s.hmsCount=3;
   s.hms[0]={0x03001a00,0x00020002}; s.hms[1]=s.hms[0]; s.hms[2]=s.hms[0];
   render("detail-alerts");

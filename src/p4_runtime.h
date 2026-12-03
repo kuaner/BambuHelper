@@ -49,7 +49,7 @@ bool p4CameraUiSnapshot(P4UiStatus& status);
 void p4PublishUiStatus(const P4UiStatus& status);
 uint32_t p4LoopStackMinWords();
 uint32_t p4UiLoopStackMinWords();
-void requestWiFiTransportRebuild();
+void requestWiFiTransportProbe();
 void* p4WifiTaskHandle();
 bool p4NetworkSnapshot(P4NetworkStatus& status);
 bool p4WifiOnline();

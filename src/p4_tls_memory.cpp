@@ -12,12 +12,14 @@ namespace {
 size_t cacheAlignment = 0;
 std::atomic<uint32_t> externalAllocations{0}, externalFailures{0};
 std::atomic<uint32_t> failedAllocations{0}, lastFailureBytes{0}, lastFailureCaps{0};
+std::atomic<const char*> lastFailureFunction{nullptr};
 
 // The heap callback can run inside a low-level allocation. Record only; all
 // logging stays in the low-rate health task after the allocation has returned.
-void IRAM_ATTR allocationFailed(size_t bytes, uint32_t caps, const char*) {
+void IRAM_ATTR allocationFailed(size_t bytes, uint32_t caps, const char* function) {
   lastFailureBytes.store(bytes, std::memory_order_relaxed);
   lastFailureCaps.store(caps, std::memory_order_relaxed);
+  lastFailureFunction.store(function, std::memory_order_relaxed);
   failedAllocations.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -57,11 +59,14 @@ void p4TlsMemoryStart() {
 }
 
 void p4TlsMemoryLog() {
-  Serial.printf("[tls-memory] psram_allocations=%lu failures=%lu heap_failures=%lu last_bytes=%lu last_caps=0x%lx\n",
+  const char* function = lastFailureFunction.load(std::memory_order_relaxed);
+  Serial.printf("[tls-memory] psram_allocations=%lu failures=%lu heap_failures=%lu last_bytes=%lu last_caps=0x%lx function=%s\n",
                 (unsigned long)externalAllocations.load(std::memory_order_relaxed),
                 (unsigned long)externalFailures.load(std::memory_order_relaxed),
                 (unsigned long)failedAllocations.load(std::memory_order_relaxed),
                 (unsigned long)lastFailureBytes.load(std::memory_order_relaxed),
-                (unsigned long)lastFailureCaps.load(std::memory_order_relaxed));
+                (unsigned long)lastFailureCaps.load(std::memory_order_relaxed),
+                function ? function : "none");
 }
+uint32_t p4HeapAllocationFailures() { return failedAllocations.load(std::memory_order_relaxed); }
 #endif

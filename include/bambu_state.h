@@ -216,6 +216,8 @@ enum P4Metric : uint32_t {
 struct BambuState {
 #if defined(BOARD_IS_WS_P4_7B)
   uint32_t p4Known;
+  uint32_t lastPrintStateMs;  // last report that actually contained gcode_state
+  bool awaitingPrintStatus;   // cached job awaits a printer-reported gcode_state
   float nozzleDiameter;
   char nozzleType[24];
   float nozzleDiameterN[2];

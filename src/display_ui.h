@@ -139,6 +139,9 @@ void markFrameDirty();
 
 void setScreenState(ScreenState state);
 ScreenState getScreenState();
+void enterManualClockStandby();
+bool isManualClockStandby();
+void leaveManualClockStandby();
 void setBacklight(uint8_t level);
 void applyDisplaySettings();  // re-apply rotation, bg, force redraw
 void triggerDisplayTransition(); // start printer-name overlay on rotation

@@ -38,28 +38,18 @@ void stop(uint8_t slot) {
   MqttConn& conn = connections[slot];
   if (conn.mqtt && conn.mqtt->connected()) conn.mqtt->disconnect();
   conn.active = false; states[slot].connected = false;
+  states[slot].awaitingPrintStatus = p4PrinterConfigured(conn.config);
+  conn.diag.connectTime = 0;
   conn.disconnectSince = 0; conn.wasConnected = false;
 }
-void execute(uint8_t slot, P4MqttCommand::Kind kind) {
-  if (slot >= MAX_ACTIVE_PRINTERS) return;
-  MqttConn& conn = connections[slot];
-  switch (kind) {
-    case P4MqttCommand::Stop:
-      stop(slot); releaseClients(conn); break;
-    case P4MqttCommand::Configure:
-      stop(slot); releaseClients(conn); initConnSlot(slot); break;
-    case P4MqttCommand::Reconnect:
-      stop(slot); conn.consecutiveFails = 0; conn.lastReconnectAttempt = 0;
-      conn.active = p4PrinterConfigured(conn.config); break;
-    case P4MqttCommand::Refresh:
-      if (conn.active && conn.mqtt && conn.mqtt->connected()) requestPushall(conn, PUSHALL_MANUAL);
-      else { conn.consecutiveFails = 0; conn.lastReconnectAttempt = 0; conn.disconnectSince = 0; }
-      break;
-    case P4MqttCommand::Resume: break;
-  }
+void resetBackoff(MqttConn& conn) {
+  conn.consecutiveFails = 0;
+  conn.lastReconnectAttempt = 0;
+  conn.disconnectSince = 0;
 }
 void drainCommands(bool online) {
   for (uint8_t slot = 0; slot < MAX_ACTIVE_PRINTERS; ++slot) {
+    MqttConn& conn = connections[slot];
     const bool stopped = lifecycle.stopped(slot) || !online;
     if (stopped) {
       commands.discardTransient(slot);
@@ -77,21 +67,32 @@ void drainCommands(bool online) {
       // or refresh work. Configure belongs to persisted settings: retain it
       // so a save while offline/OTA is applied when the link comes back.
       commands.discardTransient(slot);
-      stop(slot); releaseClients(connections[slot]); initConnSlot(slot);
-      wasStopped[slot] = false; publish(slot);
+      resetBackoff(conn);
+      conn.active = p4PrinterConfigured(conn.config);
+      wasStopped[slot] = false;
     }
-    const bool configure = commands.takeConfigure(slot);
-    const bool reconnect = commands.takeReconnect(slot);
     if (lifecycle.stopped(slot)) {
-      // A stop can arrive after resume was observed but before these flags
-      // were drained. Never reopen or pushall into that stop generation.
+      // A stop can arrive during resume. Leave the committed config pending.
       stop(slot); releaseClients(connections[slot]); publish(slot);
       wasStopped[slot] = true;
       continue;
     }
-    if (configure) execute(slot, P4MqttCommand::Configure);
-    if (reconnect) execute(slot, P4MqttCommand::Reconnect);
-    if (commands.takeRefresh(slot)) execute(slot, P4MqttCommand::Refresh);
+    const bool configure = commands.takeConfigure(slot);
+    if (configure) {
+      stop(slot); releaseClients(conn);
+      if (!initConnSlot(slot)) {
+        commands.configure(slot);  // retry a missed settings snapshot before using this slot
+        continue;
+      }
+    }
+    if (commands.takeReconnect(slot) && (!conn.mqtt || !conn.mqtt->connected())) {
+      // Waking the display expedites a disconnected slot. Keep a working subscription.
+      resetBackoff(conn);
+    }
+    if (commands.takeRefresh(slot)) {
+      if (conn.active && conn.mqtt && conn.mqtt->connected()) requestPushall(conn, PUSHALL_MANUAL);
+      else resetBackoff(conn);
+    }
     int8_t light = lightPending[slot].load(std::memory_order_acquire);
     if (light && connections[slot].active && connections[slot].mqtt &&
         connections[slot].mqtt->connected() && sendLightCtrl(connections[slot], light > 0)) {
@@ -101,7 +102,7 @@ void drainCommands(bool online) {
   }
 }
 void task(void*) {
-  for (uint8_t i = 0; i < MAX_ACTIVE_PRINTERS; ++i) { initConnSlot(i); publish(i); }
+  for (uint8_t i = 0; i < MAX_ACTIVE_PRINTERS; ++i) commands.configure(i);
   uint32_t lastHealth = 0;
   P4NetworkStatus network{};
   bool haveNetwork = false;
@@ -113,13 +114,8 @@ void task(void*) {
                         network.online && !network.ap && !network.ota;
     drainCommands(online);
     for (uint8_t i = 0; i < MAX_ACTIVE_PRINTERS; ++i) {
-      if (!online || lifecycle.stopped(i)) {
-      // Keep the configured slot armed. A temporary link loss must not turn
-      // into a permanently disabled connection after Wi-Fi recovers.
-        if (connections[i].mqtt && connections[i].mqtt->connected()) connections[i].mqtt->disconnect();
-        states[i].connected = false; connections[i].wasConnected = false;
-        connections[i].disconnectSince = 0;
-      } else if (connections[i].active) handleConn(connections[i]);
+      // A stop can arrive after the command drain but before socket service.
+      if (online && !lifecycle.stopped(i) && connections[i].active) handleConn(connections[i]);
       publish(i);
     }
     const uint32_t now = millis();

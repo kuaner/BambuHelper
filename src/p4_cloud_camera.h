@@ -17,6 +17,7 @@ struct P4CameraAccount {
   const char* appDeviceId=nullptr;
   const char* taskId=nullptr; // query the friendly design name once per job
   uint16_t plateIndex=0;
+  bool preferRelay=true;
   void (*progress)(const char*)=nullptr; // fixed diagnostic stage names only
 };
 struct P4CameraResult {

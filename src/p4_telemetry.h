@@ -5,6 +5,16 @@
 #include <cstdlib>
 #include <cmath>
 
+inline bool mergeP4ReportedPrintState(JsonObjectConst print, BambuState& state, uint32_t now) {
+  const char* reported = print["gcode_state"].as<const char*>();
+  if (!reported || parsePrinterGcodeState(reported) == GCODE_UNKNOWN) return false;
+  setPrinterGcodeStateRaw(state, reported);
+  state.printing = isPrintingGcodeState(state.gcodeStateId);
+  state.lastPrintStateMs = now;
+  state.awaitingPrintStatus = false;
+  return true;
+}
+
 inline void mergeP4Nozzle(JsonObjectConst fields, float& diameter, char* type, size_t size) {
   JsonVariantConst value = fields["diameter"];
   float next = 0;

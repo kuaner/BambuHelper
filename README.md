@@ -99,10 +99,10 @@ microSD、板载摄像头采集、RS485、CAN 和麦克风不属于当前看板�
 使用 Python 3.10–3.14 和 PlatformIO。P4 工具链固定为 pioarduino `55.03.311` /
 Arduino-ESP32 `3.3.11`，先确认芯片版本再选环境。
 
-| 芯片 / 功能 | PlatformIO 环境 | 发布镜像 |
+| 芯片 / 功能 | PlatformIO 环境 | 当前源码的镜像文件名 |
 | --- | --- | --- |
-| Rev1.3 / pre-v3，云端实景 | `ws_p4_lcd_7b_rev1_camera` | `BambuHelper-ws_p4_lcd_7b_rev1_camera-v4.0.4-*.bin` |
-| Rev3.1+，云端实景 | `ws_p4_lcd_7b_camera` | `BambuHelper-ws_p4_lcd_7b_camera-v4.0.4-*.bin` |
+| Rev1.3 / pre-v3，云端实景 | `ws_p4_lcd_7b_rev1_camera` | `BambuHelper-ws_p4_lcd_7b_rev1_camera-v4.0.5-*.bin` |
+| Rev3.1+，云端实景 | `ws_p4_lcd_7b_camera` | `BambuHelper-ws_p4_lcd_7b_camera-v4.0.5-*.bin` |
 
 正式发布时，在 `main` 更新 `FW_VERSION` 后推送同名 `vX.Y.Z` tag。GitHub Actions 会自动编译两种芯片版本，生成 Full / OTA 与 SHA256 校验文件，并创建 GitHub Release；无需手动上传固件。
 
@@ -115,7 +115,9 @@ pio device monitor -b 115200 --port /dev/你的串口
 
 `Full.bin` 用于完整 USB 恢复，从地址 `0x0` 写入；`ota.bin` 用于相同芯片版本、
 相同实景构建的手动网页 OTA。**不能跨芯片版本或跨有无实景的构建进行 OTA。**
-OTA 当前不是无人值守升级：已验证的路径是保留 NVS 的 USB 刷写。刷机不需要擦除整片 Flash。
+**`Full.bin` 覆盖 NVS，会清除 Wi-Fi、账号和实景设置**，即使没有指定整片擦除。
+OTA 当前不是无人值守升级；已验证的保留 NVS 的 USB 更新是上面的 PlatformIO 分段烧录，
+且要求分区布局兼容。刷机不需要擦除整片 Flash。
 
 本版不包含上游 Web Flasher 或其他设备镜像。详细引脚、镜像地址、分区与硬件限制见
 [P4 安装和硬件说明](docs/ESP32-P4-7B.md)。

@@ -167,6 +167,7 @@ P4CameraResult p4CaptureCloudSnapshotFromAccount(const P4CameraAccount& account,
     if(strcmp(type,"tutk")!=0){result.error=Error::Protocol;return result;}
     ticket.uid=data["ttcode"]|"";ticket.passwd=data["passwd"]|"";ticket.authkey=data["authkey"]|"";
     ticket.region=data["region"]|(account.region==REGION_CN?"cn":"us");ticket.relay_id=ticket.uid;
+    ticket.force_relay=account.preferRelay;
     http.end();tls.stop();
   }
   if(account.progress)account.progress("tutk_snapshot");
@@ -202,7 +203,6 @@ bambu_camera::Error p4CaptureCloudSnapshot(const obn::camera::tutk::TutkSessionP
   if(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)<1024*1024)
     return bambu_camera::Error::TooLarge;
   auto preferred=ticket;
-  preferred.force_relay=true;
   preferred.allow_path_fallback=true;
   try{return bambu_camera::capture(preferred,jpeg,timeout_ms,failure,stage,diagnostics);}
   catch(...){jpeg.clear();return bambu_camera::Error::TooLarge;}

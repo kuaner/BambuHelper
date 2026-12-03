@@ -91,6 +91,7 @@ public:
 const char* stateName(const BambuState& s, bool networkOnline) {
   if (!networkOnline) return "网络重连中";
   if (!s.connected) return "打印机重连中";
+  if (s.awaitingPrintStatus) return "等待打印机数据";
   switch (s.gcodeStateId) {
     case GCODE_RUNNING: return "正在打印";
     case GCODE_PAUSE: return "打印已暂停";
@@ -102,7 +103,7 @@ const char* stateName(const BambuState& s, bool networkOnline) {
   }
 }
 uint16_t accent(const BambuState& s) {
-  if (!s.connected) return MUTED;
+  if (!s.connected || s.awaitingPrintStatus) return MUTED;
   return s.gcodeStateId == GCODE_FAILED ? RED : s.gcodeStateId == GCODE_PAUSE ? ORANGE : GREEN;
 }
 } // namespace
@@ -170,7 +171,12 @@ void header(Canvas& cv, const PrinterSlot& p, const P4DashboardView& v, time_t n
   if (deviceIp && deviceIp[0]) cv.text(deviceIp, end + 28, headerAxis, std::max(0, 784 - end - 28), MUTED, FONT_CJK, 1, BG, true);
   char clock[16] = "--:--";
   if (now > 1700000000) { struct tm local; localtime_r(&now, &local); strftime(clock, sizeof(clock), "%H:%M", &local); }
-  cv.text(clock, 814, 22, 86, FG, FONT_BODY_2X, .85f);
+  cv.text(clock, 754, 22, 94, FG, FONT_BODY_2X, .85f);
+  // Manual clock standby. The 28px hit target matches the other top icons.
+  cv.g.drawCircle(CLOCK_STANDBY_X, 38, 12, FG);
+  cv.g.drawLine(CLOCK_STANDBY_X, 38, CLOCK_STANDBY_X, 29, FG);
+  cv.g.drawLine(CLOCK_STANDBY_X, 38, CLOCK_STANDBY_X + 8, 42, FG);
+  cv.g.fillCircle(CLOCK_STANDBY_X, 38, 2, FG);
   // Draw icons with primitives so they remain crisp at the native resolution.
   if (v.page >= 0) {
     cv.g.drawLine(928, 27, 914, 38, FG); cv.g.drawLine(914, 38, 928, 49, FG);
@@ -321,7 +327,7 @@ void job(Canvas& cv, const PrinterSlot& p, time_t now, bool networkOnline, uint3
   p4CameraJobName(p,taskName,sizeof(taskName));
 #endif
   const char* stage = runningStageLabel(s);
-  const char* status = !s.connected ? stateName(s,networkOnline) :
+  const char* status = (!networkOnline || !s.connected || s.awaitingPrintStatus) ? stateName(s,networkOnline) :
                        stage ? stage : s.gcodeStateId != GCODE_RUNNING ? stateName(s,networkOnline) : nullptr;
   int titleWidth = RIGHT - CONTENT;
   if (status) {
@@ -345,7 +351,8 @@ void job(Canvas& cv, const PrinterSlot& p, time_t now, bool networkOnline, uint3
   cv.text("预计剩余",608,142,220,MUTED,FONT_P4_CN_SMALL,1,BG,true);
   if (known(s, P4_REMAINING) && s.printing) duration(b, sizeof(b), s.remainingMinutes); else snprintf(b, sizeof(b), "—");
   cv.text(b,605,188,240,FG,FONT_P4_DURATION,1,BG,true);
-  if (s.connected && s.gcodeStateId == GCODE_RUNNING && known(s, P4_REMAINING) && now > 1700000000) {
+  if (networkOnline && s.connected && !s.awaitingPrintStatus && s.gcodeStateId == GCODE_RUNNING &&
+      known(s, P4_REMAINING) && now > 1700000000) {
     time_t finish = now + s.remainingMinutes * 60;
     struct tm local; localtime_r(&finish, &local); char hhmm[8]; strftime(hhmm, sizeof(hhmm), "%H:%M", &local);
     snprintf(b, sizeof(b), "%s 完成", hhmm); cv.text(b,608,234,230,MUTED,FONT_P4_CN_SMALL,1,BG,true);
@@ -507,7 +514,8 @@ void details(Canvas& cv,const PrinterSlot& p,const P4DashboardView& v,time_t now
     snprintf(b,sizeof(b),"%u / %u",s.layerNum,s.totalLayers); row(cv,"打印层数",s.totalLayers?b:"—",284);
     if(known(s,P4_REMAINING)&&s.printing) duration(b,sizeof(b),s.remainingMinutes); else snprintf(b,sizeof(b),"—");
     row(cv,"预计剩余",b,343);
-    const char* stage=runningStageLabel(s); row(cv,"当前阶段",stage?stage:stateName(s,networkOnline),402);
+    const char* stage=networkOnline && s.connected && !s.awaitingPrintStatus ? runningStageLabel(s) : nullptr;
+    row(cv,"当前阶段",stage?stage:stateName(s,networkOnline),402);
     snprintf(b,sizeof(b),"%u",s.plateIdx); row(cv,"打印盘",s.plateIdx?b:"—",461);
   } else if(v.page==1) {
     ams(cv,s,v.amsPage,48,169,928,true);
@@ -600,6 +608,7 @@ P4Action p4DashboardGesture(P4DashboardView& v,const BambuState& s,p4ui::Gesture
     return P4Action::None;
   }
   if(p.y<68) {
+    if(clockStandbyContains(p)) return P4Action::ClockStandby;
     if(p.x>=SETTINGS_X-13&&p.x<W) v.page=4;
     else if(p.x>=DETAILS_X&&p.x<DETAILS_X+DETAILS_W&&p.y>=DETAILS_Y&&p.y<DETAILS_Y+DETAILS_H)v.page=v.page>=0?-1:0;
     else if(p.x<790&&v.page<0)return P4Action::NextPrinter;
@@ -623,5 +632,71 @@ void drawP4Dashboard(lgfx::LovyanGFX& g,const PrinterSlot& p,const P4DashboardVi
   if(v.page<0) { printerPanel(cv,p,v,now); job(cv,p,now,networkOnline,progressPhase); ams(cv,p.state,v.amsPage,CONTENT,AMS_Y,RIGHT-CONTENT,false); }
   else details(cv,p,v,now,deviceIp,networkOnline);
   g.setTextSize(1); g.setFont(nullptr);
+}
+
+namespace {
+struct ClockPrintStatus {
+  bool active = false;
+  bool progressKnown = false;
+  uint8_t progress = 0;
+  bool remainingKnown = false;
+  uint16_t remaining = 0;
+  int32_t finishMinute = 0;
+  int8_t gcodeState = 0;
+  bool operator==(const ClockPrintStatus& other) const {
+    return active == other.active && progressKnown == other.progressKnown &&
+           progress == other.progress && remainingKnown == other.remainingKnown &&
+           remaining == other.remaining && finishMinute == other.finishMinute &&
+           gcodeState == other.gcodeState;
+  }
+};
+ClockPrintStatus previousClockPrintStatus;
+}
+
+void resetP4ClockPrintStatus() {
+  previousClockPrintStatus = {};
+}
+
+void drawP4ClockPrintStatus(lgfx::LovyanGFX& g,const PrinterSlot& printer,time_t now) {
+  const auto& state=printer.state;
+  ClockPrintStatus next;
+  next.active=state.connected && !state.awaitingPrintStatus && state.printing;
+  next.progressKnown=known(state,P4_PROGRESS);
+  next.progress=next.progressKnown?std::min<unsigned>(100,state.progress):0;
+  next.remainingKnown=known(state,P4_REMAINING);
+  next.remaining=state.remainingMinutes;
+  next.finishMinute=(next.remainingKnown && now>1700000000)
+    ? int32_t((now+state.remainingMinutes*60)/60) : 0;
+  next.gcodeState=state.gcodeStateId;
+  if(next==previousClockPrintStatus) return;
+  const bool hadStatus=previousClockPrintStatus.active;
+  previousClockPrintStatus=next;
+  if(!hadStatus&&!next.active) return;
+
+  constexpr int cardX=152,cardY=405,cardW=720,cardH=112;
+  g.fillRoundRect(cardX,cardY,cardW,cardH,18,BG);
+  if(!next.active) return;
+  g.fillRoundRect(cardX,cardY,cardW,cardH,18,SURFACE);
+  Canvas cv(g);
+  char progress[40]={};
+  if(next.progressKnown) snprintf(progress,sizeof(progress),"打印进度 %u%%",next.progress);
+  else snprintf(progress,sizeof(progress),"打印进度 --");
+  char finish[64]={};
+  if(next.finishMinute) {
+    struct tm local{};
+    const time_t stamp=time_t(next.finishMinute)*60;
+    if(localtime_r(&stamp,&local)) strftime(finish,sizeof(finish),"预计 %H:%M 完成",&local);
+  } else if(next.remainingKnown) {
+    char durationText[32]={};
+    duration(durationText,sizeof(durationText),next.remaining);
+    snprintf(finish,sizeof(finish),"预计剩余 %s",durationText);
+  } else {
+    snprintf(finish,sizeof(finish),"预计完成 --:--");
+  }
+  cv.text(progress,180,437,300,FG,FONT_P4_CN_SMALL,1,SURFACE,true);
+  cv.text(finish,500,437,344,FG,FONT_P4_CN_SMALL,1,SURFACE,true);
+  const uint16_t color=state.gcodeStateId==GCODE_PAUSE
+    ? ORANGE : dispSettings.statusOkColor;
+  drawP4Progress(g,182,477,660,next.progress,0,color);
 }
 #endif

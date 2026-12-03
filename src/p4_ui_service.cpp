@@ -43,6 +43,7 @@ void p4UiPublishStatus() {
   status.screen = getScreenState(); status.page = p4DashboardPage();
   status.amsPage = p4DashboardAmsPage(); status.dashboard = p4DashboardActive();
   status.nightBlackout = isNightBlackout();
+  status.manualStandby = isManualClockStandby();
   status.cameraImage = p4DashboardShowingCamera();
   status.slot = rotState.displayIndex;
   static uint32_t lastStackSample = 0;
@@ -57,7 +58,8 @@ void p4UiPublishStatus() {
   if (!statusPublished || refresh || previous.screen != status.screen || previous.page != status.page ||
       previous.amsPage != status.amsPage || previous.loopStackMin != status.loopStackMin ||
       previous.dashboard != status.dashboard || previous.nightBlackout != status.nightBlackout ||
-      previous.cameraImage != status.cameraImage || previous.slot != status.slot) {
+      previous.cameraImage != status.cameraImage || previous.slot != status.slot ||
+      previous.manualStandby != status.manualStandby) {
     p4PublishUiStatus(status);
     statusPublished = true;
   }

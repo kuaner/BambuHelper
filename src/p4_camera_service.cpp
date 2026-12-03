@@ -20,6 +20,9 @@
 #include "display_p4.h"
 #include "p4_dashboard_layout.h"
 #include "p4_camera_schedule.h"
+#include "p4_camera_display_status.h"
+#include "p4_camera_route.h"
+#include "p4_tls_memory.h"
 #include "p4_json_allocator.h"
 
 extern WebServer server;
@@ -96,9 +99,22 @@ struct Job {
 };
 
 void publishStatus() {
-  statusForUi.update(status);
+  // Capture reports several diagnostic stages in quick succession. They are
+  // useful over HTTP, but the dashboard only shows the fields below; changing
+  // a stage alone must not make it repaint the whole screen.
+  P4CameraDisplayStatus display;
+  display.nextUpdateAt = status.nextUpdateAt;
+  display.busy = status.busy;
+  display.automatic = status.automatic;
+  strlcpy(display.blockedBy, status.blockedBy, sizeof(display.blockedBy));
+  static P4CameraDisplayStatus previous;
+  static bool published = false;
+  if (statusForUi.update(status) && (!published || !(display == previous))) {
+    previous = display;
+    published = true;
+    revision.fetch_add(1, std::memory_order_release);
+  }
   statusForHttp.update(status);
-  revision.fetch_add(1, std::memory_order_release);
 }
 
 void stage(const char* name) {
@@ -131,7 +147,7 @@ std::unique_ptr<Job> readJob(uint8_t slot, JobReadResult& outcome) {
   if (!p4CameraConfigSnapshot(slot, config) || config.mode == CONN_LOCAL || !config.serial[0]) return {};
   if (!enabled.load(std::memory_order_acquire)) { outcome = JobReadResult::Credentials; return {}; }
   BambuState snapshot{};
-  if (!p4CameraSnapshot(slot, snapshot) || !snapshot.connected) return {};
+  if (!p4CameraSnapshot(slot, snapshot) || !snapshot.connected || snapshot.awaitingPrintStatus) return {};
   auto job = std::unique_ptr<Job>(new(std::nothrow) Job);
   if (!job) { outcome = JobReadResult::Resources; return {}; }
   BambuVector<char> token(CLOUD_TOKEN_MAX);
@@ -239,16 +255,49 @@ bool capture(uint8_t slot) {
   struct Release {
     ~Release() { p4AuxTransportRelease(P4AuxTransportOwner::Camera); }
   } release;
+  // Record the system-wide low watermark over the whole capture, including
+  // asynchronous network work between the existing stage samples. Compare
+  // the post-capture values after the Job and transport objects are freed.
+  struct CaptureMemory {
+    const size_t internalBefore = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    const size_t dmaBefore = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    const size_t psramBefore = ESP.getFreePsram();
+    const uint32_t failuresBefore = p4HeapAllocationFailures();
+    const bool monitoring = heap_caps_monitor_local_minimum_free_size_start() == ESP_OK;
+    ~CaptureMemory() {
+      const size_t internalMin = monitoring ? heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) : 0;
+      const size_t dmaMin = monitoring ? heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA) : 0;
+      const size_t psramMin = monitoring ? heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) : 0;
+      if (monitoring) heap_caps_monitor_local_minimum_free_size_stop();
+      Serial.printf("[camera-memory] internal=%u/%u/%u dma=%u/%u/%u psram=%u/%u/%u alloc_failures=%lu\n",
+                    unsigned(internalBefore), unsigned(internalMin), unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                    unsigned(dmaBefore), unsigned(dmaMin), unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA)),
+                    unsigned(psramBefore), unsigned(psramMin), unsigned(ESP.getFreePsram()),
+                    (unsigned long)(p4HeapAllocationFailures() - failuresBefore));
+    }
+  } memory;
   JobReadResult outcome=JobReadResult::Offline;
-  auto job = readJob(slot,outcome);
+  std::unique_ptr<Job> job;
+  try {
+    job = readJob(slot,outcome);
+  } catch (...) {
+    // Token/credential scratch buffers can fail before the network-capture
+    // try block below. Keep the worker alive and schedule a bounded retry.
+    outcome = JobReadResult::Resources;
+  }
   if (!job) {
     strlcpy(status.phase, outcome==JobReadResult::Credentials ? "credentials_required" :
             outcome==JobReadResult::Resources ? "resources_unavailable" : "waiting_for_mqtt",
             sizeof(status.phase));
     status.attempted = true;
     status.busy = false;
+    if (outcome == JobReadResult::Resources) {
+      status.result = P4CameraResult{};
+      status.result.error = bambu_camera::Error::TooLarge;
+      status.failures = std::min(status.failures + 1, 4u);
+    }
     publishStatus();
-    return true;
+    return outcome != JobReadResult::Resources;
   }
   const uint32_t began = millis();
   status.busy = true;
@@ -270,9 +319,17 @@ bool capture(uint8_t slot) {
   account.appDeviceId = job->deviceId.c_str();
   account.taskId = job->lookupName ? job->taskId.c_str() : nullptr;
   account.plateIndex = job->plateIndex;
+  static P4CameraRoutePreference routeChoices[MAX_ACTIVE_PRINTERS];
+  account.preferRelay = routeChoices[slot].preferRelay();
   try {
     BambuVector<uint8_t> jpeg;
     P4CameraResult imageResult = p4CaptureCloudSnapshotFromAccount(account, jpeg);
+    auto& route = routeChoices[slot];
+    route.observe(imageResult.error == bambu_camera::Error::None,
+                  imageResult.snapshotDiagnostics.connectionPath);
+    if (route.preferRelay() != account.preferRelay)
+      Serial.printf("[camera-route] slot=%u next=%s\n", unsigned(slot),
+                    route.preferRelay() ? "relay" : "direct");
     bool decoded = false;
     if (imageResult.error == bambu_camera::Error::None) {
       decoded = decodeImage(jpeg, *job);
@@ -381,7 +438,7 @@ void cameraTask(void*) {
       printer = {};
     }
     havePrinter = p4CameraSnapshot(slot, printer) || havePrinter;
-    const bool printerReady = havePrinter && printer.connected &&
+    const bool printerReady = havePrinter && printer.connected && !printer.awaitingPrintStatus &&
                               printer.gcodeStateId != GCODE_UNKNOWN;
     haveUi = p4CameraUiSnapshot(ui) || haveUi;
     const bool visible = dashboardVisible.load(std::memory_order_acquire) &&

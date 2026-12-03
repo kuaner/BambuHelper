@@ -10,6 +10,9 @@
 #include "display_gauges.h"   // ellipsizeToWidth
 #include <time.h>
 #include "p4_tasmota_stub.h"
+#if defined(BOARD_IS_WS_P4_7B)
+#include "display_p4.h"
+#endif
 
 // Base (1x) digit metrics for the simple clock. Layout-agnostic on purpose:
 // LY_ARK_* values in some layout profiles (e.g. layout_480x480.h) are already
@@ -283,6 +286,9 @@ void resetClock() {
   roundTicksDrawn = false;
   roundPrevDot    = -1;
 #endif
+#if defined(BOARD_IS_WS_P4_7B)
+  resetP4ClockPrintStatus();
+#endif
 }
 
 // Footer on the idle/clock screen: one line per configured printer with its
@@ -547,6 +553,12 @@ void drawClock() {
                             (dispSettings.hideClockDate ? 0 : (DATE_GAP + dateFontH));
     drawClockInfo(sw, sh, clockBottom, bg, dateClr);
   }
+
+#if defined(BOARD_IS_WS_P4_7B)
+  if (isManualClockStandby()) {
+    drawP4ClockPrintStatus(tft, displayedPrinter(), time(nullptr));
+  }
+#endif
 
   // --- Only update digits/date when minute changes ---
   if (now.tm_min == prevMinute) return;

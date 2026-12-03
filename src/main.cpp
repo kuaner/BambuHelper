@@ -135,6 +135,9 @@ bool toggleAmsPage() {
 static bool isPrinterActivityStateFresh(uint8_t slot) {
   if (slot >= MAX_ACTIVE_PRINTERS || !isPrinterConfigured(slot)) return false;
   BambuState& s = printers[slot].state;
+#if defined(BOARD_IS_WS_P4_7B)
+  if (s.awaitingPrintStatus) return false;
+#endif
   if (s.connected) return true;
   if (s.lastUpdate == 0) return false;
 
@@ -150,11 +153,15 @@ static bool isPrinterActiveForDisplay(uint8_t slot) {
   return s.printing || s.ams.anyDrying;
 }
 
-static bool anyPrinterPrinting() {
+static bool anyPrinterPrinting(bool includeInterrupted = false) {
   for (uint8_t i = 0; i < MAX_ACTIVE_PRINTERS; i++) {
-    if (isPrinterActivityStateFresh(i) && printers[i].state.printing) {
-      return true;
-    }
+    if (!printers[i].state.printing) continue;
+#if defined(BOARD_IS_WS_P4_7B)
+    // An interrupted print can hold the current display awake; only a live
+    // print can wake a sleeping panel or cause automatic printer selection.
+    if (includeInterrupted && isPrinterConfigured(i)) return true;
+#endif
+    if (isPrinterActivityStateFresh(i)) return true;
   }
   return false;
 }
@@ -406,6 +413,7 @@ static void doTapActions() {
   }
 
   if (isSleepStickyScreen(cur)) {
+    leaveManualClockStandby();
     setBacklight(getEffectiveBrightness());
     finishActive = false;
     idleClockActive = false;
@@ -986,6 +994,7 @@ static void handleDisplayedPrinterFinishState(ScreenState current, BambuState& s
 }
 
 static void handleDisplayedPrinterIdleState(ScreenState current, const BambuState& s) {
+  if (isManualClockStandby()) return;
   // SCREEN_CLOCK and SCREEN_OFF are sticky - only button press or
   // new print (s.printing -> SCREEN_PRINTING) exits them. keepDisplayOn is the
   // exception (#180): a screen that slept before the setting changed has to
@@ -1003,11 +1012,22 @@ static void handleDisplayedPrinterIdleState(ScreenState current, const BambuStat
 }
 
 static void handleDisplayedPrinterConnectedState(ScreenState current, BambuState& s) {
+#if defined(BOARD_IS_WS_P4_7B)
+  if (s.awaitingPrintStatus) {
+    if (!isSleepStickyScreen(current) && (s.printing || !p4DashboardActive()))
+      setScreenState(s.printing ? SCREEN_PRINTING : SCREEN_IDLE);
+    return;  // a cached state cannot wake the display or announce a finish
+  }
+#endif
   if (s.gcodeStateId != GCODE_FINISH) {
     finishDismissedByWake = false;
     if (finishDryViewSlot == rotState.displayIndex) finishDryView = 0;
   }
   if (s.printing) {
+    if (isManualClockStandby()) {
+      ledSetActivity(s.gcodeStateId == GCODE_PAUSE ? LED_ACT_PAUSED : LED_ACT_PRINTING);
+      return;
+    }
     if (current != SCREEN_PRINTING) {
       setScreenState(SCREEN_PRINTING);
     }
@@ -1148,7 +1168,8 @@ static void updateDisplayedPrinterScreenState() {
   bool displayHold =
       rotState.displayHoldUntilMs != 0 &&
       (long)(rotState.displayHoldUntilMs - nowMs) > 0;
-  if (!displayHold && isSleepStickyScreen(current) && anyPrinterDrying()) {
+  if (!displayHold && !isManualClockStandby() &&
+      isSleepStickyScreen(current) && anyPrinterDrying()) {
     uint8_t displayed = rotState.displayIndex < MAX_ACTIVE_PRINTERS
                         ? rotState.displayIndex : 0;
     if (!isPrinterActivityStateFresh(displayed) ||
@@ -1213,7 +1234,11 @@ static void updateDisplayedPrinterScreenState() {
 #if defined(BOARD_IS_WS_P4_7B)
   // The P4 dashboard itself renders the connection state. Do not replace it
   // with the legacy blocking/connecting page during a network interruption.
-  if (p4DashboardActive()) return;
+  if (!s.connected && s.printing) {
+    if (!isSleepStickyScreen(current)) setScreenState(SCREEN_PRINTING);
+    return;
+  }
+  if (p4DashboardActive() && !s.connected) return;
 #endif
   if (!s.connected) {
     uint8_t displayed = rotState.displayIndex < MAX_ACTIVE_PRINTERS
@@ -1276,7 +1301,7 @@ static void handleDisplaySleepTimeouts() {
           (millis() - finishScreenStart > (unsigned long)dpSettings.finishDisplayMins * 60000UL);
       bool immediateClockTransition = (dpSettings.finishDisplayMins == 0) &&
           (dpSettings.showClockAfterFinish || buttonType == BTN_DISABLED);
-      if ((timeoutReached || immediateClockTransition) && !anyPrinterPrinting()) {
+      if ((timeoutReached || immediateClockTransition) && !anyPrinterPrinting(/*includeInterrupted=*/true)) {
         transitionToClockOrOff();
         finishActive = false;
       }
@@ -1287,7 +1312,7 @@ static void handleDisplaySleepTimeouts() {
        (cur == SCREEN_PRINTING && dpSettings.keepPrintScreen)) &&
       !dpSettings.keepDisplayOn && dpSettings.finishDisplayMins > 0) {
     // Don't sleep while AMS is drying - the drying screen is useful
-    if (!anyPrinterPrinting() && !anyPrinterDrying()) {
+    if (!anyPrinterPrinting(/*includeInterrupted=*/true) && !anyPrinterDrying()) {
       if (!idleClockActive) {
         idleClockStart = millis();
         idleClockActive = true;
@@ -1635,6 +1660,7 @@ static void rotateWithinSlots(const uint8_t slots[], uint8_t count, unsigned lon
 }
 
 static void handleRotation() {
+  if (isManualClockStandby()) return;
   // Split view owns the screen while it is active - never rotate underneath it.
   if (getScreenState() == SCREEN_SPLIT) return;
   if (rotState.mode == ROTATE_OFF) return;

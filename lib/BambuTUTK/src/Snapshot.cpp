@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #include "Snapshot.hpp"
+#include "SnapshotBudget.hpp"
 #if defined(BOARD_IS_WS_P4_7B)
 #include "p4_json_allocator.h"
 #else
@@ -165,7 +166,8 @@ Error capture(const obn::camera::tutk::TutkSessionParams& params,BambuVector<uin
   }
   jpeg.clear();SnapshotReceiver transfer;
   std::atomic<bool> replyReceived{false};
-  const auto deadline=Clock::now()+std::chrono::milliseconds(timeout_ms);
+  const auto deadline=captureStarted+std::chrono::milliseconds(
+      snapshotPreferredBudget(timeout_ms,params.allow_path_fallback));
   obn::camera::tutk::TutkSession session;
   session.join(params,[&](const uint8_t* data,int size,int64_t,bool){
     if(size>0){replyReceived.store(true,std::memory_order_release);transfer.feed(data,static_cast<size_t>(size));}
@@ -216,12 +218,13 @@ Error capture(const obn::camera::tutk::TutkSessionParams& params,BambuVector<uin
   if(diagnostics) *diagnostics=finalDiagnostics;
 
   const bool routeCanChange = params.force_relay || transport.connectionPath != 3;
-  if (params.allow_path_fallback && routeCanChange &&
+  const uint32_t preferredDurationMs=static_cast<uint32_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-captureStarted).count());
+  const uint32_t remainingMs=snapshotRemainingBudget(timeout_ms,preferredDurationMs);
+  if (params.allow_path_fallback && routeCanChange && remainingMs &&
       (result == Error::Timeout || result == Error::Connect)) {
     const SnapshotFailure preferredFailure=failure?*failure:transfer.failure();
     const SnapshotStage preferredStage=stage?*stage:transfer.stage();
-    const uint32_t preferredDurationMs=static_cast<uint32_t>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-captureStarted).count());
     auto alternateParams=params;
     alternateParams.force_relay=!params.force_relay;
     alternateParams.allow_path_fallback=false;
@@ -229,7 +232,7 @@ Error capture(const obn::camera::tutk::TutkSessionParams& params,BambuVector<uin
     SnapshotFailure alternateFailure=SnapshotFailure::None;
     SnapshotStage alternateStage=SnapshotStage::NotStarted;
     SnapshotDiagnostics alternateDiagnostics{};
-    const Error alternateResult=capture(alternateParams,alternateJpeg,timeout_ms,
+    const Error alternateResult=capture(alternateParams,alternateJpeg,remainingMs,
                                         &alternateFailure,&alternateStage,
                                         &alternateDiagnostics);
     alternateDiagnostics.fallbackAttempted=true;

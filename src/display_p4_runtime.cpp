@@ -10,11 +10,16 @@
 #include "buzzer.h"
 #include "led.h"
 #include "p4_camera_service.h"
+#include "p4_frame_damage.h"
 #include "p4_runtime.h"
+#include <esp_heap_caps.h>
 namespace {
 P4DashboardView view;
 p4ui::TouchTracker touch;
 lgfx::LGFX_Sprite frame;
+uint16_t* previousFrame = nullptr;
+lgfx::LovyanGFX* previousTarget = nullptr;
+bool previousFrameValid = false;
 BambuState previous;
 PrinterConfig previousConfig;
 P4DashboardView previousView;
@@ -24,7 +29,8 @@ uint32_t lastDraw = 0;
 time_t previousMinute = 0;
 uint32_t lastInteraction = 0;
 uint8_t previousRotation = 255;
-uint32_t previousWifiState = 0xffffffff;
+bool previousNetworkOnline = false;
+char previousNetworkIp[16]{};
 uint32_t lastProgressAnimation = 0;
 uint32_t followedCameraGeneration = 0;
 uint32_t previousCameraGeneration = 0;
@@ -48,7 +54,7 @@ static uint32_t progressPhase(uint32_t now) {
 bool tickP4Dashboard() {
   if (!drawn || view.page >= 0) return false;
   const auto& s = displayedPrinter().state;
-  if (!s.connected || !s.printing || s.progress == 0 || s.progress > 100 ||
+  if (!s.connected || s.awaitingPrintStatus || !s.printing || s.progress == 0 || s.progress > 100 ||
       !(s.p4Known & P4_PROGRESS)) return false;
   const uint32_t now = millis();
   if (now - lastProgressAnimation < 45) return false;
@@ -58,8 +64,10 @@ bool tickP4Dashboard() {
   return true;
 }
 void leaveP4Dashboard() {
-  if (!drawn && !frame.getBuffer()) return;
+  if (!drawn && !frame.getBuffer() && !previousFrame) return;
   frame.setFont(nullptr); frame.deleteSprite();
+  if (previousFrame) heap_caps_free(previousFrame);
+  previousFrame = nullptr; previousTarget = nullptr; previousFrameValid = false;
   view = P4DashboardView{}; drawn = false; previousSlot = 255;
 }
 bool handleP4DashboardTouch() {
@@ -86,6 +94,9 @@ bool handleP4DashboardTouch() {
           view=P4DashboardView{}; drawn=false; triggerDisplayTransition(); break;
         }
       }
+    } else if (action == P4Action::ClockStandby) {
+      enterManualClockStandby();
+      p4CameraVisibility(rotState.displayIndex, false);
     }
   }
   return true;
@@ -103,9 +114,10 @@ bool updateP4Dashboard(bool force) {
   const auto pages=p4AmsPageCount(p.state.ams);
   if (view.amsPage>=pages) view.amsPage=0;
   const time_t wall=time(nullptr);
-  P4NetworkStatus network{};
+  // A busy mailbox may fail to return a snapshot on this pass. Preserve the
+  // last published state instead of drawing a spurious offline/empty IP.
+  static P4NetworkStatus network{};
   p4NetworkSnapshot(network);
-  const uint32_t wifiState = network.wifiState;
   uint32_t cameraGeneration=0;
 #if defined(P4_CLOUD_CAMERA_EXPERIMENTAL)
   cameraGeneration=p4CameraGeneration();
@@ -115,15 +127,21 @@ bool updateP4Dashboard(bool force) {
   // Transport timestamps are not visual changes. An identical delta report
   // should not decode artwork or repaint the entire display.
   BambuState snapshot=p.state;
-  snapshot.lastUpdate=0; snapshot.lastPrintDataMs=0;
+  snapshot.lastUpdate=0; snapshot.lastPrintDataMs=0; snapshot.lastPrintStateMs=0;
   const bool viewChanged=memcmp(&view,&previousView,sizeof(view))!=0;
   if (!force && drawn && !viewChanged && now-lastDraw<250) return false;
   if (!force && drawn && !memcmp(&snapshot,&previous,sizeof(snapshot)) &&
       !memcmp(&p.config,&previousConfig,sizeof(p.config)) &&
-      !memcmp(&view,&previousView,sizeof(view)) && previousMinute==wall/60 && previousWifiState==wifiState &&
+      !memcmp(&view,&previousView,sizeof(view)) && previousMinute==wall/60 &&
+      previousNetworkOnline==network.online && !strcmp(previousNetworkIp,network.ip) &&
       previousCameraGeneration==cameraGeneration) return false;
   if (!frame.getBuffer()) {
     frame.setPsram(true); frame.setColorDepth(16); frame.createSprite(1024,600);
+  }
+  if (frame.getBuffer() && !previousFrame) {
+    previousFrame = static_cast<uint16_t*>(heap_caps_malloc(
+      size_t(p4ui::W) * p4ui::H * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    previousFrameValid = false;
   }
   setFont(tft,FONT_NONE);
   const char* ip = network.ip;
@@ -137,12 +155,52 @@ bool updateP4Dashboard(bool force) {
                     rotState.displayIndex, p.state.gcodeState, p.state.progress);
     }
   }
-  if (frame.getBuffer()) frame.pushSprite(tft_ptr,0,0);
-  markFrameDirty();
+  bool repainted = !frame.getBuffer();
+  if (frame.getBuffer()) {
+    const auto* pixels = static_cast<const uint16_t*>(frame.getBuffer());
+    const bool full = force || !drawn || !previousFrame || !previousFrameValid ||
+                      previousTarget != tft_ptr || view.page != previousView.page;
+    if (full) {
+      frame.pushSprite(tft_ptr,0,0);
+      if (previousFrame) {
+        memcpy(previousFrame, pixels, size_t(p4ui::W) * p4ui::H * sizeof(uint16_t));
+        previousFrameValid = true;
+      }
+      repainted = true;
+    } else {
+      int32_t oldX, oldY, oldW, oldH;
+      tft.getClipRect(&oldX, &oldY, &oldW, &oldH);
+      auto push = [&](int x, int y, int w, int h) {
+        tft.setClipRect(x, y, w, h);
+        frame.pushSprite(tft_ptr, 0, 0);
+        repainted = true;
+      };
+      p4FrameDamage(previousFrame, pixels, p4ui::W, p4ui::H,
+        [&](int x, int y, int w, int h) {
+          push(x, y, w, h);
+          for (int row = y; row < y + h; ++row) {
+            const size_t offset = size_t(row) * p4ui::W + x;
+            memcpy(previousFrame + offset, pixels + offset, size_t(w) * sizeof(uint16_t));
+          }
+        });
+      // The shimmer is drawn directly on the panel, outside the saved frame.
+      // Restore its strip when printing stops, even if its base pixels match.
+      if (previous.printing && !previous.awaitingPrintStatus &&
+          (!snapshot.printing || snapshot.awaitingPrintStatus) && view.page < 0)
+        push(p4ui::CONTENT, p4ui::PROGRESS_Y, p4ui::RIGHT - p4ui::CONTENT, 8);
+      tft.setClipRect(oldX, oldY, oldW, oldH);
+    }
+    previousTarget = tft_ptr;
+  } else {
+    previousFrameValid = false;
+    previousTarget = nullptr;
+  }
+  if (repainted) markFrameDirty();
   previous=snapshot; previousConfig=p.config; previousView=view;
   previousMinute=wall/60; lastDraw=now; drawn=true;
-  previousWifiState=wifiState;
+  previousNetworkOnline=network.online;
+  strlcpy(previousNetworkIp,network.ip,sizeof(previousNetworkIp));
   previousCameraGeneration=cameraGeneration;
-  return true;
+  return repainted;
 }
 #endif

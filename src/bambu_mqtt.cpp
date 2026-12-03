@@ -490,6 +490,16 @@ static bool ensureClients(MqttConn& c) {
 //  Request pushall for one connection
 // ---------------------------------------------------------------------------
 #if defined(BOARD_IS_WS_P4_7B)
+static void dropP4ReportSession(MqttConn& c) {
+  c.io->stop();
+  c.mqtt->connected();  // propagate the closed socket into PubSubClient's state
+  c.diag.lastRc = c.mqtt->state();
+  c.diag.connectTime = 0;
+  BambuState& state = workerStates(c.slotIndex);
+  state.connected = false;
+  state.awaitingPrintStatus = true;
+}
+
 bool requestPushall(MqttConn& c, uint8_t reasonValue) {
   const PushallReason reason = static_cast<PushallReason>(reasonValue);
 #else
@@ -512,6 +522,9 @@ static bool requestPushall(MqttConn& c, PushallReason reason) {
 #if defined(BOARD_IS_WS_P4_7B)
     Serial.printf("[mqtt-stage] slot=%u pushall_failed reason=%u rc=%d\n",
                   c.slotIndex, unsigned(reason), c.mqtt->state());
+    // A partial MQTT write leaves the packet stream unusable. Reconnect with
+    // the normal transport backoff instead of publishing on every worker tick.
+    dropP4ReportSession(c);
 #endif
     MQTT_LOG("[%d] pushall publish FAILED", c.slotIndex);
     return false;
@@ -768,6 +781,8 @@ static void hmsInsertSorted(BambuState& s, uint32_t attr, uint32_t code) {
 // connected" — see the MqttConn.hmsBaseline* flags.
 static bool parseMqttPayload(byte* payload, unsigned int length, BambuState& s,
                              const char* serial, bool baselineWindow) {
+  // The state and core-data freshness clocks refer to the same report.
+  const unsigned long reportMs = millis();
   const char* payloadEnd = (const char*)payload + length;
   // Reported to the caller so the baseline window can close on the report that
   // actually carries print.hms — not on whichever frame happens to land next.
@@ -910,8 +925,8 @@ static bool parseMqttPayload(byte* payload, unsigned int length, BambuState& s,
               uint32_t packed = entry["temp"].as<unsigned int>();
               s.nozzleTemp   = (float)(packed & 0xFFFF);
               s.nozzleTarget = (float)(packed >> 16);
-              s.lastUpdate = millis();
-              s.lastPrintDataMs = millis();
+              s.lastUpdate = reportMs;
+              s.lastPrintDataMs = reportMs;
               MQTT_LOG("dual nozzle=%d temp=%.0f target=%.0f", s.activeNozzle, s.nozzleTemp, s.nozzleTarget);
             }
           }
@@ -1032,7 +1047,7 @@ static bool parseMqttPayload(byte* payload, unsigned int length, BambuState& s,
             // list. Treat those as partial updates; clearing unitCount there
             // makes the landscape AMS column briefly collapse to the 0-AMS layout.
             mergeAmsUnits(s.ams, units, hasTraySnapshot);
-            if (s.ams.unitCount > 0) s.lastUpdate = millis();
+            if (s.ams.unitCount > 0) s.lastUpdate = reportMs;
           }
 
           // --- Pass 2: tray-level data (only full snapshots) ---
@@ -1195,7 +1210,7 @@ static bool parseMqttPayload(byte* payload, unsigned int length, BambuState& s,
 
   JsonObject print = doc["print"];
   if (print.isNull()) {
-    s.lastUpdate = millis();  // message arrived, but no print data
+    s.lastUpdate = reportMs;  // message arrived, but no print data
     return sawHmsArray;
   }
 
@@ -1209,6 +1224,9 @@ static bool parseMqttPayload(byte* payload, unsigned int length, BambuState& s,
 
   // Delta merge: only update fields present in this message.
   // Track whether core print-dashboard fields arrived (for stale recovery).
+#if defined(BOARD_IS_WS_P4_7B)
+  bool corePrintData = mergeP4ReportedPrintState(print, s, reportMs);
+#else
   bool corePrintData = false;
 
   if (print["gcode_state"].is<const char*>()) {
@@ -1217,6 +1235,7 @@ static bool parseMqttPayload(byte* payload, unsigned int length, BambuState& s,
     setPrinterGcodeStateRaw(s, state);
     s.printing = isPrintingGcodeState(s.gcodeStateId);
   }
+#endif
 
   // Current stage: substage shown in place of the ETA line while RUNNING (prep
   // and mid-print filament swaps). Partial pushes omit it - keep the last value.
@@ -1848,8 +1867,8 @@ static bool parseMqttPayload(byte* payload, unsigned int length, BambuState& s,
   }
 #endif  // HAS_HMS_UI
 
-  s.lastUpdate = millis();
-  if (corePrintData) s.lastPrintDataMs = millis();
+  s.lastUpdate = reportMs;
+  if (corePrintData) s.lastPrintDataMs = reportMs;
 #if defined(BOARD_IS_WS_P4_7B)
   static bool firstCore[MAX_ACTIVE_PRINTERS]{};
   if (corePrintData) {
@@ -1977,7 +1996,12 @@ void finishReconnect(MqttConn& c,bool connected,unsigned long t0) {
     }
 
 #if defined(BOARD_IS_WS_P4_7B)
-    workerStates(c.slotIndex).connected = true;
+    BambuState& state = workerStates(c.slotIndex);
+    state.connected = true;
+    c.reportRecovery.beginSession(state);
+    c.stalePushallSentMs = 0;
+    c.lastRecoveryResolvedMs = 0;
+    c.hotFinishArmed = c.hotFinishHintConsumed = false;
 #else
     printers[c.slotIndex].state.connected = true;
 #endif
@@ -2034,15 +2058,12 @@ void finishReconnect(MqttConn& c,bool connected,unsigned long t0) {
     c.diag.lastRc = c.mqtt->state();
     c.diag.connectDurMs = millis() - t0;
 #if defined(BOARD_IS_WS_P4_7B)
-    // Wi-Fi self-heal hook: the link owner still believes it is online, yet
-    // the broker keeps failing at the transport layer (TCP/TLS down, not a
-    // credentials reject) deeply into phase-3 backoff. That is the signature
-    // of a hosted link that only looks alive — ask for a transport rebuild
-    // (recoverWiFiTransport throttles it to one per minute).
+    // A failed broker does not prove Wi-Fi is broken. Ask the Wi-Fi owner to
+    // test the C6 control path; it decides whether independent evidence is
+    // strong enough to rebuild the link.
     if ((c.diag.lastRc == -2 || c.diag.lastRc == -3) &&
-        c.consecutiveFails >= BAMBU_BACKOFF_PHASE1 + BAMBU_BACKOFF_PHASE2) {
-      Serial.println("[mqtt-wifi] repeated transport failures while Wi-Fi looks online — requesting link rebuild");
-      requestWiFiTransportRebuild();
+        c.consecutiveFails >= BAMBU_BACKOFF_PHASE1) {
+      requestWiFiTransportProbe();
     }
 #endif
     // Cloud DNS/TCP/TLS/MQTT failures belong to this connection only. A
@@ -2098,7 +2119,7 @@ void reconnectConn(MqttConn& c) {
   if (c.printerUnreachable) interval = BAMBU_OFFLINE_PROBE_MS;
 
   // First attempt is immediate; subsequent attempts respect the interval
-  if (c.diag.lastAttemptMs && now - c.lastReconnectAttempt < interval) return;
+  if (c.lastReconnectAttempt && now - c.lastReconnectAttempt < interval) return;
 
   c.diag.lastAttemptMs = now;
   c.lastReconnectAttempt = now;
@@ -2246,14 +2267,21 @@ void handleConn(MqttConn& c) {
     }
     s.connected = false;
     c.diag.connectTime = 0;
+#if defined(BOARD_IS_WS_P4_7B)
+    s.awaitingPrintStatus = true;
+#endif
     reconnectConn(c);
+#if defined(BOARD_IS_WS_P4_7B)
+    return;  // a transport outage does not end a print
+#endif
   } else {
     c.disconnectSince = 0;  // reset grace timer on healthy connection
 
+    const bool cloud = isCloudMode(cfg.mode);
     // Initial pushall: request full status once after connecting.
     // Cloud also gets this — without it, display shows "waiting" until
     // the broker naturally sends a full status (can take minutes).
-    if (!c.initialPushallSent && c.connectTime > 0 &&
+    if (!c.initialPushallSent &&
         millis() - c.connectTime > BAMBU_PUSHALL_INITIAL_DELAY) {
       feedMqttWatchdog();
       if (requestPushall(c, PUSHALL_INITIAL)) {
@@ -2264,10 +2292,34 @@ void handleConn(MqttConn& c) {
       }
     }
 
+#if defined(BOARD_IS_WS_P4_7B)
+    if (!c.initialPushallSent) return;
+    const auto recovery = c.reportRecovery.poll(millis(), cloud, s, c.lastPushallRequest);
+    if (recovery == P4MqttReportRecovery::Action::Reconnect) {
+      ++c.diag.reportReconnects;
+      Serial.printf("[mqtt-stage] slot=%u report_timeout reconnects=%lu\n",
+                    c.slotIndex, (unsigned long)c.diag.reportReconnects);
+      dropP4ReportSession(c);
+      return;
+    }
+    if (recovery == P4MqttReportRecovery::Action::RequestStatus) {
+      const auto reason = !s.printing && cloud && c.gotDataSinceConnect
+                          ? PUSHALL_PERIODIC_IDLE : PUSHALL_RECOVERY_CONN_DEAD;
+      if (!requestPushall(c, reason)) return;
+#if HAS_HMS_UI
+      if (s.gcodeStateId == GCODE_UNKNOWN) {
+        c.hmsBaselineOpen = c.hmsBaselineSeal = true;
+        c.hmsBaselineOpenMs = millis();
+      }
+#endif
+    }
+    if (s.awaitingPrintStatus) return;
+#endif
+
     // Periodic pushall and retry: LAN only.
     // Cloud pushes data automatically; repeated publish to request topic
     // may trigger access_denied (TLS alert 49) on the cloud broker.
-    if (!isCloudMode(cfg.mode)) {
+    if (!cloud) {
       if (c.initialPushallSent && !c.gotDataSinceConnect &&
           millis() - c.lastPushallRequest > 10000) {
         MQTT_LOG("[%d] No data after pushall, retrying...", c.slotIndex);
@@ -2280,7 +2332,9 @@ void handleConn(MqttConn& c) {
         feedMqttWatchdog();
         requestPushall(c, PUSHALL_PERIODIC);
       }
-    } else {
+    }
+#if !defined(BOARD_IS_WS_P4_7B)
+    else {
       // Cloud: low-rate periodic pushall while NOT printing. The cloud broker
       // sometimes drops the IDLE->RUNNING state delta to a subscriber, leaving
       // us stuck on the clock screen during an already-running print (only a
@@ -2294,18 +2348,11 @@ void handleConn(MqttConn& c) {
         requestPushall(c, PUSHALL_PERIODIC_IDLE);
       }
     }
+#endif
   }
 
-  // Stale detection uses two freshness signals:
-  // - lastPrintDataMs: core dashboard fields (temps, fans, progress, state)
-  // - lastUpdate: any MQTT message at all (connection alive)
-  //
-  // Key rule: if lastUpdate is fresh (messages flowing) but lastPrintDataMs
-  // is stale, the printer is ALIVE but not sending core data. In that case
-  // send a rate-limited recovery pushall but NEVER clear to IDLE/UNKNOWN -
-  // showing "Ready" during an active print is worse than showing stale data.
-  //
-  // Clear to IDLE only when the connection itself is dead (lastUpdate stale).
+  // The state-specific hints below use both report traffic and core telemetry.
+  // On P4, unanswered reports are handled above, on the connected socket.
 
   bool cloud = isCloudMode(cfg.mode);
   unsigned long connStaleMs = cloud ? BAMBU_STALE_TIMEOUT * 5 : BAMBU_STALE_TIMEOUT;
@@ -2330,6 +2377,9 @@ void handleConn(MqttConn& c) {
 
   // --- Active print: core data freshness ---
   if (s.printing) {
+#if defined(BOARD_IS_WS_P4_7B)
+    return;
+#else
     unsigned long printStaleMs = cloud ? BAMBU_PRINT_STALE_TIMEOUT : BAMBU_STALE_TIMEOUT;
     bool coreStale = s.lastPrintDataMs > 0 && millis() - s.lastPrintDataMs > printStaleMs;
 
@@ -2362,6 +2412,7 @@ void handleConn(MqttConn& c) {
       if (c.stalePushallSentMs > 0) c.lastRecoveryResolvedMs = millis();
       c.stalePushallSentMs = 0;  // core data is fresh
     }
+#endif
 
   // --- FINISH: core data freshness ---
   } else if (s.gcodeStateId == GCODE_FINISH) {
@@ -2588,15 +2639,16 @@ static void extractCloudUserIdIfNeeded(uint8_t i) {
 }
 
 // Reset one connection slot + its BambuState, then arm it if configured.
-void initConnSlot(uint8_t i) {
+bool initConnSlot(uint8_t i) {
   MqttConn& c = conns(i);
+  c.slotIndex = i;
 #if defined(BOARD_IS_WS_P4_7B)
   c.active = false;
-  if (!p4WorkerConfigSnapshot(i, c.config)) return;
+  if (!p4WorkerConfigSnapshot(i, c.config)) return false;
+  c.reportRecovery = {};
 #else
   c.config = printers[i].config;
 #endif
-  c.slotIndex = i;
 #if defined(BOARD_IS_WS_P4_7B)
   mqttPrinters[i].config = c.config;
 #endif
@@ -2630,9 +2682,8 @@ void initConnSlot(uint8_t i) {
   setPrinterGcodeStateCanonical(s, GCODE_UNKNOWN);
 
 #if defined(BOARD_IS_WS_P4_7B)
-  const bool configured = isCloudMode(c.config.mode)
-    ? (c.config.serial[0] && c.config.cloudUserId[0])
-    : (c.config.ip[0] && c.config.serial[0]);
+  const bool configured = p4PrinterConfigured(c.config);
+  s.awaitingPrintStatus = configured;
 #else
   const bool configured = isPrinterConfigured(i);
 #endif
@@ -2647,6 +2698,7 @@ void initConnSlot(uint8_t i) {
     releaseClients(c);
     Serial.printf("MQTT: [%d] not configured, skipping\n", i);
   }
+  return true;
 }
 
 // Pending chamber-light command per slot: -1 none, 0 off, 1 on. Set by the web
