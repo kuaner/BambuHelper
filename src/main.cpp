@@ -28,6 +28,7 @@
 #include <time.h>
 #if defined(BOARD_IS_WS_P4_7B)
 #include <esp32-hal-hosted.h>
+#include "p4_wifi_restart.h"
 // LovyanGFX VLWfont::drawChar uses alloca(glyphWidth * glyphHeight).
 // A 112px progress digit needs ~6KB before the surrounding render frames;
 // Arduino's default 8KB loop stack overflows on the first live dashboard.
@@ -2102,6 +2103,7 @@ void setup() {
   Serial.begin(115200);
   Serial.printf("\n=== BambuHelper %s Starting ===\n", FW_VERSION);
 #if defined(BOARD_IS_WS_P4_7B)
+  p4WifiReportPreviousRestart();
   // Set before the first WiFi call; the radio is an ESP32-C6 SDIO slave.
   if (!hostedSetPins(18, 19, 14, 15, 16, 17, 54)) {
     Serial.println("LCD-7B: failed to configure ESP-Hosted SDIO pins");

@@ -7,8 +7,8 @@ GT911 触摸，以及通过 SDIO 连接的 ESP32-C6 无线协处理器。
 
 ## 编译与烧录
 
-使用 Python 3.10–3.14 和 PlatformIO。此板型固定在 pioarduino `55.03.311`
-（Arduino-ESP32 `3.3.11`），与厂商 Arduino 示例一致。
+使用 Python 3.10–3.14 和 PlatformIO。此板型固定在 pioarduino `55.03.313`
+和 Arduino-ESP32 `3.3.13`。两种 P4 库均包含 ESP-IDF `5.5.6`、ESP-Hosted `2.13.1` 和 esp_wifi_remote `1.6.5`。
 首次构建需要下载 P4 工具链和预编译库。
 
 本机全局 `pio` 若使用 Python 3.15，可在项目内使用独立环境：
@@ -177,4 +177,4 @@ P4 新字体与机型图片只链接到两个 P4 环境；各自仍须使用对�
 `examples/arduino/libraries/GFX_Library_for_Arduino/src/databus/Arduino_ESP32DSIPanel.cpp`、
 `examples/arduino/examples/09_Audio_Playback/` 和 `examples/arduino/README_ZH.md`。
 另见[微雪官方文档](https://docs.waveshare.net/ESP32-P4-WIFI6-Touch-LCD-7B/)
-和 [pioarduino 55.03.311](https://github.com/pioarduino/platform-espressif32/releases/tag/55.03.311)。
+和 [pioarduino 55.03.313](https://github.com/pioarduino/platform-espressif32/releases/tag/55.03.313)。

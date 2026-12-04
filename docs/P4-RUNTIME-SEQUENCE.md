@@ -40,11 +40,19 @@ owner 按有限退避重试初始化；不得删除唯一 owner 后永久失去�
 只在 owner 就绪后创建，创建动作有持续重试，不存在“只调用一次，失败后永远没有
 端口 80”的路径。MQTT 和实景必须同时检查 `ownerReady && online && !ap && !ota`。
 
-云端 TLS、MQTT 认证、订阅和实景失败不会直接重建 Wi-Fi。MQTT 连续传输失败时，
-Wi-Fi owner 最多每 30 秒查询一次 C6 的无线控制接口；查询成功不会重建连接，只有
-两次间隔至少 30 秒的控制通信失败才尝试重建。无线连接曾经正常、此后持续 5 分钟
-没有 IP，且已经多次退避重连仍失败时，才会重启看板；从开机起始终无法取得 IP 的
-情况仍保留 15 分钟兜底，OTA 期间不重启。IP 非零并不保证数据通路仍然可用。
+Wi-Fi owner 先按 10、30、60 秒分阶段退避重连。每次关联成功后给 DHCP 留 30 秒。
+曾取得 IPv4 时，掉线至少 90 秒且已有 4 次连接尝试后，可尝试一次 C6 STA stop/start。
+持续无 IPv4 至少 5 分钟且已累计 13 次恢复尝试，才允许整机兜底重启。从开机起始终
+未取得 IPv4 时，STA 重启和整机重启的时间门槛分别为 3 分钟和 15 分钟。无线恢复与
+手动 OTA 互斥。
+
+云端 TLS、MQTT 认证、订阅和实景各自处理失败。MQTT 连续传输失败而 STA 仍报告在线时，
+Wi-Fi owner 最多每 30 秒查询一次 C6 的无线控制接口。两次相隔至少 30 秒的控制通信失败
+可提前触发 STA stop/start。STA stop/start 保持 Hosted SDIO 初始化。
+
+应用在整机兜底重启前把离线时长、尝试次数和堆统计写入 RTC 内存。下次软件复位启动时，
+串口输出 `[wifi-restart] previous_boot`，网页 `/debug` 的 `last_wifi_recovery_restart` 字段提供
+同一记录。SDIO 驱动也可在致命错误时触发软件复位，应对照重启前的驱动日志。
 
 每个 MQTT 槽位分别跟踪 broker 连接和打印机报告。云打印时核心字段静默 2 分钟，或空闲时
 5 分钟未确认 `gcode_state`，worker 请求全量状态。刚订阅后首个 `pushall` 无回应也会进入
@@ -134,33 +142,40 @@ MQTT、实景凭据/协议和云端抓图的 ArduinoJson 文档共用分配策�
 使用 PSRAM，小对象留在内部 RAM，扩容纳同一内存区域；PSRAM 分配失败时解析失败，
 不转为消耗最后的内部 RAM 储备。释放沿用块头记录的分配区域，失败路径释放整棵文档。
 
-### SDIO 接收内存（当前 Arduino 3.3.11 / ESP-Hosted 2.12.11）
+### SDIO 接收内存
 
 ```mermaid
 sequenceDiagram
   participant W as Wi-Fi owner
   participant O as ESP-Hosted OS 分配接口
+  participant E as sdio_process_rx
   participant R as sdio_read
   participant I as 内部 DMA heap
   participant P as PSRAM DMA heap
   W->>O: 无线启动前安装接收分配适配器
-  R->>O: 扩容流式 RX 缓冲（多个 1536B 帧）
+  E->>O: C6 上报发送队列深度时预分配两个 RX 缓冲
+  R->>O: 收包时按需扩容 RX 缓冲
   O->>P: 优先分配按缓存行对齐的 PSRAM DMA 缓冲
   alt PSRAM 分配成功
-    P-->>R: 有效 RX 缓冲，保留内部 RAM 给网络和 Flash 栈
+    P-->>O: 返回 RX 缓冲
   else PSRAM 分配失败
     O->>I: 原有分配器后备
-    I-->>R: 原有缓冲或明确失败
+    I-->>O: 返回分配结果
   end
-  Note over O: TX 池保持原分配器；1600B 步长不满足 P4 的 128B PSRAM 对齐
+  Note over O: 寄存器读写和发送分配沿用 SDK 接口
 ```
 
-这是固定版本 SDK 的接收分配适配，不能通过只改应用编译宏来假装改过预编译驱动。
-只对 `sdio_read` 的流式数据缓冲优先使用 PSRAM DMA，寄存器和 TX 池仍走原接口；
-缓冲沿用 SDK 的 `free()` 释放规则。适配器安装后不再修改，后台只记录原子计数。
-SDK 更换版本时必须重新核对分配入口、任务名、DMA 对齐和释放接口。
-背景与上游复现见 [ESP-Hosted #243](https://github.com/espressif/esp-hosted-mcu/issues/243)、
-[TX 对齐 #219](https://github.com/espressif/esp-hosted-mcu/issues/219)。
+Arduino 3.3.13 在 Rev1.3 和 Rev3.1+ 上都使用 ESP-Hosted 2.13.1。两种预编译库都启用 SDIO 流式接收和双缓冲，关闭了 Hosted 内存池。
+C6 上报发送队列深度时，`sdio_process_rx` 在握手阶段分配接收缓冲。旧 C6 固件可能省略该字段，
+此时 `sdio_read` 在运行中按需分配。两条路径中至少 1536 字节的缓冲优先使用 DMA 可访问的 PSRAM，
+按运行时查询的缓存行大小对齐，沿用 SDK 的 `free()`。更新 SDK 时需重新核对调用线程与分配、释放接口。
+[ESP-Hosted 2.13.1 SDIO 驱动](https://github.com/espressif/esp-hosted-mcu/blob/0e8d0e3f0c2723deaf15441200cb4d8c53fea230/host/drivers/transport/sdio/sdio_drv.c)
+
+`v4.2.0` 发布固件使用 ESP-Hosted 2.12.11。该版本在完整关闭 Hosted 时遗漏释放约 40 KiB 的内部 DMA 共享池。
+它也会把合法的 SDIO 接收计数误判为总线故障。主机用两版驱动的接收函数验证了同一组输入，计数从
+`0x000ffffe` 增至 `0x000fffff` 时旧版丢弃这次读取，2.13.1 返回 1 字节，并能识别总线故障值 `0xffffffff`。
+上游从 2.12.12 起包含这两处修复。现场自动重启前的日志与堆数据缺失，具体触发原因仍待确认。
+[共享池释放修复](https://github.com/espressif/esp-hosted-mcu/commit/d0f4646d622e023ca617a15463dc3bb02b389798) · [SDIO 接收修复](https://github.com/espressif/esp-hosted-mcu/commit/a8204f950927c17ecf6d737927cf34b4200ffbd3)
 
 ### 启动分配与界面交互边界
 
@@ -263,7 +278,8 @@ TLS 操作期间的精确最小值。
    主机测试和 TSAN 通过。
 2. 桌面预览验证首张实景、手动切换、固定布局和 AMS 跟随/保持；P4 串行构建通过。
 3. USB 烧录保留 NVS。串口确认 Wi-Fi 初始化、获得 IP、MQTT 各阶段，不仅检查是否重启。
-4. `/status` 与 `/screen.bmp` 可用；路由器断网/恢复、云端连接失败/恢复分别验证，
-   确认云端故障不重建 Wi-Fi。
+4. 确认 `/status` 与 `/screen.bmp` 可用。分别验证短时无线中断和触发 STA stop/start 后的
+   IPv4 与 MQTT 恢复，核对 `uptime` 连续增长。另测云端连接失败与恢复，核对 Wi-Fi 连续在线。
+   [无线恢复与重启诊断](P4-INSTALL-AND-PROVISION.md#等待网络与自动重启)
 5. 实景成功、协议失败、慢任务名三种情况分别验证，确认旧图不会被失败清空，
    渲染触摸持续响应。

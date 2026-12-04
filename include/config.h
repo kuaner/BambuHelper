@@ -114,8 +114,9 @@
 // esp-hosted (P4 + C6) self-healing. Both the connection flag and a cached IP
 // can be stale; a missing IP is useful evidence, but a present IP is not proof
 // that the data path works.
-#define P4_FAKE_ONLINE_RECONNECT_MS   30000  // connected-but-no-IP this long -> forced reconnect
-#define P4_FAKE_ONLINE_REBUILD_AFTER  3      // that many windows -> full transport rebuild
+#define P4_WIFI_DHCP_WAIT_MS          30000  // give an associated STA time to get IPv4
+#define P4_WIFI_STA_RESTART_MS        90000  // restart the C6 Wi-Fi driver after sustained loss
+#define P4_WIFI_STARTUP_STA_MS       180000  // longer grace period before the first connection
 #define P4_LOST_LINK_REBOOT_MS       300000  // previously working link: reboot after 5 min without an IP
 #define P4_LINK_DEAD_REBOOT_MS       900000  // no IP at all for 15 min -> reboot (power-cycle recovery)
 #define P4_LINK_DEAD_REBOOT_MIN_ATTEMPTS 3   // ...and at least this many phase-3 reconnects ran

@@ -41,7 +41,9 @@ SpscLatest<TokenSnapshot> tokenForMqtt, tokenForCamera;
 QueueHandle_t wifiCommands = nullptr;
 std::atomic<TaskHandle_t> wifiTask{nullptr};
 std::atomic<uint8_t> networkFlags{0};
-std::atomic<bool> wifiStarted{false}, networkReady{false}, otaActive{false};
+std::atomic<bool> wifiStarted{false}, networkReady{false};
+enum class LinkUse : uint8_t { Idle, Ota, WifiRecovery };
+std::atomic<LinkUse> linkUse{LinkUse::Idle};
 P4AuxTransportGate auxTransport;
 std::atomic<uint32_t> wifiCommandsDropped{0};
 std::atomic<uint32_t> wifiProbeFailures{0};
@@ -55,24 +57,25 @@ bool pendingUiSettings = false;  // UI owner retries if its scratch allocation f
 bool coreReady = false;
 uint32_t nextCoreRetry = 0;
 
-enum WifiCommand : uint8_t { ProbeTransport = 1, Reconnect = 2, GotIp = 3 };
+enum WifiCommand : uint8_t { ProbeTransport = 1, Reconnect = 2 };
 void postWifi(WifiCommand command) {
   if (!wifiCommands || xQueueSend(wifiCommands, &command, 0) != pdPASS)
     wifiCommandsDropped.fetch_add(1, std::memory_order_relaxed);
 }
 void publishNetwork() {
   P4NetworkStatus value;
-  const auto wifiState = WiFi.status();
-  value.online = wifiState == WL_CONNECTED; value.ap = isAPMode();
-  value.ota = otaActive.load(std::memory_order_acquire);
+  const auto ip = p4WifiAddress();
+  value.online = uint32_t(ip) != 0; value.ap = isAPMode();
+  value.ota = p4OtaActive();
   value.wifiOwnerReady = networkReady.load(std::memory_order_acquire);
-  value.wifiState = wifiState;
+  value.wifiState = WiFi.status();
   networkFlags.store(uint8_t(value.online) | (uint8_t(value.ap) << 1), std::memory_order_release);
   // RSSI is a synchronous C6 RPC. It is diagnostic-only: do not poll it in
   // the transport owner, let it delay Wi-Fi recovery, or confuse it with a
   // usable Internet path. An explicit low-rate diagnostic may fill it later.
   value.rssi = 0;
-  getWiFiIpText(value.ip, sizeof(value.ip));
+  snprintf(value.ip, sizeof(value.ip), "%u.%u.%u.%u", unsigned(ip[0]), unsigned(ip[1]),
+           unsigned(ip[2]), unsigned(ip[3]));
   const WifiFailInfo failure = wifiFailureValue();
   wifiFailureForUi.update(failure); wifiFailureForHttp.update(failure);
   networkForUi.update(value); networkForMqtt.update(value);
@@ -270,12 +273,22 @@ bool p4CameraNetworkSnapshot(P4NetworkStatus& status) {
 bool p4HttpNetworkSnapshot(P4NetworkStatus& status) {
   return networkForHttp.copyLatest(status);
 }
-void p4SetOtaActive(bool active) { otaActive.store(active, std::memory_order_release); }
+bool p4OtaActive() { return linkUse.load(std::memory_order_acquire) == LinkUse::Ota; }
+bool p4TryStartOta() {
+  LinkUse expected = LinkUse::Idle;
+  return linkUse.compare_exchange_strong(expected, LinkUse::Ota);
+}
+void p4FinishOta() {
+  LinkUse expected = LinkUse::Ota;
+  linkUse.compare_exchange_strong(expected, LinkUse::Idle);
+}
+bool p4TryStartWifiRecovery() {
+  LinkUse expected = LinkUse::Idle;
+  return linkUse.compare_exchange_strong(expected, LinkUse::WifiRecovery);
+}
+void p4FinishWifiRecovery() { linkUse.store(LinkUse::Idle, std::memory_order_release); }
 void requestWiFiTransportProbe() { postWifi(ProbeTransport); }
 void p4WifiReconnect() { postWifi(Reconnect); }
-void p4WifiRefreshTime() { postWifi(GotIp); }
-// Arduino dispatches Wi-Fi callbacks from its event task, not an ISR.
-void p4WifiGotIp() { postWifi(GotIp); }
 
 void p4WifiWorkerStart() {
   if (wifiStarted.exchange(true)) return;
@@ -324,29 +337,23 @@ void p4WifiWorkerStart() {
         // This is the first socket service; it is safe only after netif/lwIP.
         p4WebServiceStart();
       }
-      uint8_t command; bool probe = false, reconnect = false, online = false;
+      uint8_t command; bool probe = false, reconnect = false;
       while (xQueueReceive(wifiCommands, &command, 0) == pdPASS) {
-        probe |= command == ProbeTransport; reconnect |= command == Reconnect; online |= command == GotIp;
+        probe |= command == ProbeTransport; reconnect |= command == Reconnect;
       }
       static uint32_t appliedRevision = 0;
       static bool haveSettings = false;
-      // A saved Wi-Fi generation takes effect before this iteration's socket
-      // handling. Reconnect/GotIp commands must never use stale credentials.
+      // Apply committed credentials before handling any reconnect command.
       P4UiSettings candidate{};
-      if (p4WifiSettingsSnapshot(candidate)) {
-        const bool changed = haveSettings && candidate.revision != appliedRevision;
-        if (changed) p4WifiUpdateSettings(candidate);
-        settings = candidate;
-        appliedRevision = candidate.revision;
-        haveSettings = true;
+      if (!p4OtaActive() && p4WifiSettingsSnapshot(candidate)) {
+        if ((!haveSettings || candidate.revision != appliedRevision) && p4WifiUpdateSettings(candidate)) {
+          appliedRevision = candidate.revision;
+          haveSettings = true;
+        }
       }
       if (reconnect && !isAPMode()) refreshWiFiConnection();
-      handleWiFi();
-      if (online && WiFi.status() == WL_CONNECTED) { p4WifiServiceOnline(); Serial.println("[net-stage] ip_ready"); }
-      else if (online && !p4WifiHasCredentials()) startAP();
-      const bool canProbe = WiFi.status() == WL_CONNECTED && !isAPMode() &&
-                            !otaActive.load(std::memory_order_acquire);
-      if (online || !canProbe) hostedProbeEvidence.clear();
+      const bool canProbe = isWiFiConnected() && !isAPMode() && !p4OtaActive();
+      if (!canProbe) hostedProbeEvidence.clear();
       const uint32_t probeNow = millis();
       if (probe && canProbe && (!hostedProbeRun || uint32_t(probeNow - lastHostedProbe) >= 30000)) {
         hostedProbeRun = true;
@@ -360,24 +367,24 @@ void p4WifiWorkerStart() {
                       result == ESP_OK ? unsigned(ap.primary) : 0);
         if (result == ESP_OK) {
           hostedProbeEvidence.clear();
-        } else if (result == ESP_FAIL || result == ESP_ERR_TIMEOUT) {
-          if (hostedProbeEvidence.recordFailure(millis()) && WiFi.status() == WL_CONNECTED &&
-              !isAPMode() && !otaActive.load(std::memory_order_acquire)) {
-            Serial.println("[wifi-probe] C6 control path failed twice, rebuilding wireless link");
-            recoverWiFiTransport();
+        } else if (result == ESP_FAIL || result == ESP_ERR_TIMEOUT ||
+                   result == ESP_ERR_WIFI_NOT_CONNECT || result == ESP_ERR_WIFI_CONN) {
+          if (hostedProbeEvidence.recordFailure(millis()) && isWiFiConnected() && !p4OtaActive()) {
+            Serial.println("[wifi-probe] C6 probe failed twice while STA reported online");
+            p4WifiRecoverStaleLink();
           }
         } else {
-          // Not associated or another explicit Wi-Fi state is handled by the
-          // normal Wi-Fi state machine, not by an MQTT transport retry.
           hostedProbeEvidence.clear();
         }
       }
+      // Consumers must see Wi-Fi loss before a synchronous recovery RPC.
       publishNetwork();
+      handleWiFi();
       if (networkReady.load(std::memory_order_acquire)) p4WebServiceStart();
       const uint32_t now = millis();
       if (now - lastHeartbeat >= 10000) {
         lastHeartbeat = now;
-      Serial.printf("[wifi-health] uptime=%lu status=%u heap=%u dropped=%lu probe_failures=%lu\n",
+        Serial.printf("[wifi-health] uptime=%lu status=%u heap=%u dropped=%lu probe_failures=%lu\n",
                       now / 1000, unsigned(WiFi.status()), unsigned(ESP.getFreeHeap()),
                       (unsigned long)wifiCommandsDropped.exchange(0),
                       (unsigned long)wifiProbeFailures.load(std::memory_order_relaxed));

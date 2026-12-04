@@ -136,19 +136,77 @@ class P4RuntimeArchitectureTests(unittest.TestCase):
         task = worker[worker.index("auto task = [](void*) {"):worker.index("constexpr size_t bytes")]
         self.assertEqual(worker.count("wifiTask = xTaskGetCurrentTaskHandle();"), 1)
         self.assertIn("wifiTask = xTaskGetCurrentTaskHandle();", task)
+        self.assertRegex(task, r"publishNetwork\(\);\s*handleWiFi\(\);")
+        publish = runtime[runtime.index("void publishNetwork()"):runtime.index("void publishConfig")]
+        self.assertIn("const auto ip = p4WifiAddress();", publish)
+        self.assertIn("value.online = uint32_t(ip) != 0", publish)
         wifi = (ROOT / "src/wifi_manager.cpp").read_text()
         owner = wifi[wifi.index("bool isWiFiOwnedByWorker"):wifi.index("void getWiFiIpText")]
         self.assertIn("void* owner = p4WifiTaskHandle();", owner)
         self.assertIn("owner && xTaskGetCurrentTaskHandle() == owner", owner)
+        address = wifi[wifi.index("IPAddress p4WifiAddress()"):wifi.index("bool isAPMode()")]
+        for check in ("waitingForNewIp", "ipEventsBeforeRecovery", "WiFi.STA.connected()",
+                      "WiFi.STA.hasIP()", "WiFi.localIP()"):
+            self.assertIn(check, address)
 
     def test_wifi_settings_update_has_no_fallible_scratch_allocation(self):
         wifi = (ROOT / "src/wifi_manager.cpp").read_text()
-        update = wifi[wifi.index("bool p4WifiUpdateSettings"):wifi.index("bool p4WifiHasCredentials")]
+        update = wifi[wifi.index("bool p4WifiUpdateSettings"):wifi.index("static void onStaEvent")]
         self.assertNotIn("heap_caps_calloc", update)
-        self.assertIn("memcmp(&wifiSettings.netSettings", update)
+        reconnect = update[update.index("const bool wifiChanged"):update.index("if (wifiChanged")]
+        for field in ("wifiSSID", "wifiPass", "useDHCP", "hostname", "staticIP", "gateway", "subnet", "dns"):
+            self.assertIn(field, reconnect)
+        for field in ("memcmp", "timezoneStr", "use24h", "dateFormat", "showIPAtStartup", "mdnsEnabled"):
+            self.assertNotIn(field, reconnect)
         runtime = (ROOT / "src/p4_runtime.cpp").read_text()
         task = runtime[runtime.index("auto task = [](void*) {"):runtime.index("constexpr size_t bytes")]
         self.assertIn("candidate.revision != appliedRevision", task)
+
+    def test_wifi_recovery_and_ota_claim_the_same_link(self):
+        runtime = (ROOT / "src/p4_runtime.cpp").read_text()
+        for start, end, owner in (("p4TryStartOta", "p4FinishOta", "Ota"),
+                                  ("p4TryStartWifiRecovery", "p4FinishWifiRecovery", "WifiRecovery")):
+            claim = runtime[runtime.index(f"bool {start}()"):runtime.index(f"void {end}()")]
+            self.assertIn("LinkUse expected = LinkUse::Idle;", claim)
+            self.assertIn(f"linkUse.compare_exchange_strong(expected, LinkUse::{owner})", claim)
+        wifi = (ROOT / "src/wifi_manager.cpp").read_text()
+        dispatch = wifi.index("const auto action = policy.next")
+        recovery = wifi[dispatch:wifi.index("#else", dispatch)]
+        self.assertLess(recovery.index("!p4TryStartWifiRecovery()"), recovery.index("switch (action)"))
+        reboot = recovery[recovery.index("case P4WifiAction::Reboot:"):recovery.index("case P4WifiAction::Wait:")]
+        self.assertIn("ESP.restart()", reboot)
+        self.assertNotIn("p4FinishWifiRecovery()", reboot)
+        web = (ROOT / "src/web_server.cpp").read_text()
+        upload = web[web.index("static void handleOtaUpload()"):web.index("static void handleOtaFinish()")]
+        self.assertLess(upload.index("!p4TryStartOta()"), upload.index("Update.begin("))
+
+    def test_wifi_recovery_only_restarts_station_driver(self):
+        wifi = (ROOT / "src/wifi_manager.cpp").read_text()
+        settings = wifi[wifi.index("bool p4WifiUpdateSettings"):wifi.index("static void onStaEvent")]
+        connect = wifi[wifi.index("static bool beginStaConnectAttempt() {"):wifi.index("void startWiFiDuringSplash()")]
+        restart = wifi[wifi.index("static void restartP4Station()"):wifi.index("void handleWiFi()")]
+        dispatch = wifi.index("void handleWiFi() {")
+        recovery = wifi[dispatch:wifi.index("#else", dispatch)]
+        self.assertIn("esp_wifi_start()", connect)
+        self.assertIn("esp_wifi_stop()", restart)
+        self.assertIn("restartP4Station();", recovery)
+        self.assertIn("associatedAt.load", recovery)
+        for path in (settings, connect.split("#else", 1)[0], restart, recovery):
+            code = re.sub(r"//[^\n]*|/\*.*?\*/", "", path, flags=re.DOTALL)
+            self.assertNotRegex(code, r"\b(?:WIFI(?:_MODE)?_OFF|WIFI_MODE_NULL|esp_hosted_deinit|esp_wifi_deinit)\b")
+
+    def test_ota_restart_has_its_own_deadline(self):
+        web = (ROOT / "src/web_server.cpp").read_text()
+        finish = web[web.index("static void handleOtaFinish()"):web.index("static const esp_partition_t* rollbackCandidate")]
+        deadline = finish.index("otaRestartAt = millis()")
+        scheduled = finish[finish.rindex("#if defined(BOARD_IS_WS_P4_7B)", 0, deadline):finish.index("#else", deadline)]
+        self.assertIn("otaRestartScheduled = true;", scheduled)
+        self.assertNotIn("scheduleRestart", scheduled)
+        task = web[web.index("static void p4WebTask"):web.index("void p4WebServiceStart")]
+        self.assertRegex(task, r"if \(otaRestartScheduled && int32_t\(millis\(\) - otaRestartAt\) >= 0\)\s*ESP\.restart\(\);")
+        self.assertIn("!p4OtaActive() && pendingRestartAt", task)
+        arm = web[web.index("uint32_t p4WebArmRestart() {"):web.index("bool p4WebFinishRestart(uint32_t ticket, bool stored) {")]
+        self.assertNotIn("otaRestart", arm)
 
     def test_socket_workers_start_only_after_lwip_is_ready(self):
         runtime = (ROOT / "src/p4_runtime.cpp").read_text()
@@ -165,10 +223,12 @@ class P4RuntimeArchitectureTests(unittest.TestCase):
     def test_wifi_applies_first_saved_generation_after_startup(self):
         runtime = (ROOT / "src/p4_runtime.cpp").read_text()
         task = runtime[runtime.index("auto task = [](void*) {"):runtime.index("constexpr size_t bytes")]
-        update = task.index("if (p4WifiSettingsSnapshot(candidate))")
-        applied = task.index("appliedRevision = candidate.revision;", update)
+        update = task.index("p4WifiSettingsSnapshot(candidate)")
+        commit = task.index("p4WifiUpdateSettings(candidate)", update)
+        applied = task.index("appliedRevision = candidate.revision;", commit)
         started = task.index("haveSettings = true;", update)
-        self.assertLess(update, applied)
+        self.assertIn("!haveSettings || candidate.revision != appliedRevision", task[update:commit])
+        self.assertLess(commit, applied)
         self.assertLess(applied, started)
         self.assertNotIn("if (haveSettings) appliedRevision", task)
 

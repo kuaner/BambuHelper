@@ -3,7 +3,6 @@
 #include <new>
 #include "p4_runtime.h"
 #include "settings.h"
-#include "web_server.h"   // isOtaAutoInProgress: the link-dead reboot must not cut an OTA short
 #include "display_ui.h"
 #include "config.h"
 #include "improv_setup.h"
@@ -13,8 +12,11 @@
 #include <esp_heap_caps.h>
 #include <atomic>
 #if defined(BOARD_IS_WS_P4_7B)
+#include <esp_wifi.h>
 #include "p4_wifi_reboot_policy.h"
-static void beginStaConnectAttempt();
+#include "p4_wifi_restart.h"
+static bool beginStaConnectAttempt();
+static void startMDNS();
 static void stopAP();
 static P4UiSettings wifiSettings;
 #define P4_SETTINGS_OWNER wifiSettings
@@ -25,25 +27,34 @@ static P4UiSettings wifiSettings;
 
 static bool apMode = false;
 static DNSServer* dnsServer = nullptr;
+#if !defined(BOARD_IS_WS_P4_7B)
 static unsigned long disconnectTime = 0;
 static unsigned long lastReconnectAttempt = 0;
 static uint8_t reconnectAttempts = 0;
+#endif
 #if defined(BOARD_IS_WS_P4_7B)
-// esp-hosted self-healing timers. See config.h: the coprocessor can die
-// without ever delivering a disconnect event, so status alone is untrustworthy
-// and every guard here is gated on the netif IP instead.
-static unsigned long fakeOnlineSince = 0;   // status=connected but no lease
-static uint8_t fakeOnlineForces = 0;        // forced reconnects in that state
-static unsigned long noIpSince = 0;         // any state, no lease at all
-static bool hadIpSinceBoot = false;        // distinguish a lost link from failed initial setup
+static P4WifiOutage wifiOutage;
+static uint32_t onlineAddress = 0;
+static std::atomic<uint32_t> ipEvents{0};
+static std::atomic<uint32_t> associatedAt{0};
+static uint32_t ipEventsBeforeRecovery = 0;
+static bool waitingForNewIp = false;
+static bool staStartPending = false;
+
+static void waitForFreshIp() {
+  ipEventsBeforeRecovery = ipEvents.load(std::memory_order_acquire);
+  waitingForNewIp = true;
+}
 #endif
 static unsigned long lastStaProbe = 0;
 static unsigned long probeStartTime = 0;
 static bool staProbing = false;
+#if !defined(BOARD_IS_WS_P4_7B)
 static unsigned long phase3StartTime = 0;
-static String apSSID;
 static bool splashStaStarted = false;
 static unsigned long splashStaStartMs = 0;
+#endif
+static String apSSID;
 
 // C3 antenna workaround (issue #146): a common batch of ESP32-C3 SuperMini
 // clones (and LOLIN C3 Mini v1.0.0) ships with a mis-tuned antenna matching
@@ -73,21 +84,41 @@ static std::atomic<bool> staAuthRejected{false}, staAssociated{false};
 #if defined(BOARD_IS_WS_P4_7B)
 void p4WifiApplySettings(const P4UiSettings& settings) { wifiSettings = settings; }
 bool p4WifiUpdateSettings(const P4UiSettings& settings) {
-  const bool changed = memcmp(&wifiSettings.netSettings, &settings.netSettings, sizeof(NetworkSettings)) != 0 ||
-                       strcmp(wifiSettings.wifiSSID, settings.wifiSSID) != 0 ||
-                       strcmp(wifiSettings.wifiPass, settings.wifiPass) != 0;
+  const auto& next = settings.netSettings;
+  const bool wifiChanged = strcmp(wifiSSID, settings.wifiSSID) || strcmp(wifiPass, settings.wifiPass) ||
+    netSettings.useDHCP != next.useDHCP || strcmp(netSettings.hostname, next.hostname) ||
+    (!next.useDHCP && (strcmp(netSettings.staticIP, next.staticIP) || strcmp(netSettings.gateway, next.gateway) ||
+                       strcmp(netSettings.subnet, next.subnet) || strcmp(netSettings.dns, next.dns)));
+  if (wifiChanged && !p4TryStartWifiRecovery()) return false;
+  const bool timeChanged = strcmp(netSettings.timezoneStr, next.timezoneStr) != 0;
+  const bool mdnsChanged = netSettings.mdnsEnabled != next.mdnsEnabled;
   wifiSettings = settings;
-  if (changed) {
-    stopAP();
-    apMode = false;
-    WiFi.disconnect(false, false);
-    WiFi.mode(WIFI_OFF);
-    if (wifiSettings.wifiSSID[0]) beginStaConnectAttempt();
-    else startAP();
+  if (wifiChanged) {
+    onlineAddress = 0;
+    wifiOutage.reset();
+    waitForFreshIp();
+    if (!wifiSSID[0]) {
+      if (WiFi.STA.started()) WiFi.STA.disconnect(false, 1000);
+      startAP();
+    } else if (apMode) {
+      // Keep the setup portal reachable until the new credentials obtain an IP.
+      staProbing = false;
+      lastStaProbe = millis() - WIFI_STA_PROBE_INTERVAL;
+    } else {
+      wifiOutage.begin(millis());
+      beginStaConnectAttempt();
+      wifiOutage.attempted(P4WifiAction::Connect, millis());
+    }
+    p4FinishWifiRecovery();
+  } else {
+    if (timeChanged) configTzTime(netSettings.timezoneStr, "pool.ntp.org", "time.nist.gov");
+    if (mdnsChanged) {
+      if (netSettings.mdnsEnabled && !apMode && uint32_t(p4WifiAddress())) startMDNS();
+      else MDNS.end();
+    }
   }
-  return changed;
+  return true;
 }
-bool p4WifiHasCredentials() { return wifiSettings.wifiSSID[0] != 0; }
 #endif
 
 static void onStaEvent(arduino_event_id_t event, arduino_event_info_t info) {
@@ -95,6 +126,7 @@ static void onStaEvent(arduino_event_id_t event, arduino_event_info_t info) {
     case ARDUINO_EVENT_WIFI_STA_CONNECTED:
       staAssociated = true;
 #if defined(BOARD_IS_WS_P4_7B)
+      associatedAt.store(millis(), std::memory_order_release);
       Serial.printf("[wifi-event] associated channel=%u auth=%u\n",
                     unsigned(info.wifi_sta_connected.channel),
                     unsigned(info.wifi_sta_connected.authmode));
@@ -105,7 +137,7 @@ static void onStaEvent(arduino_event_id_t event, arduino_event_info_t info) {
       staAuthRejected = false;
       staAssociated = false;
 #if defined(BOARD_IS_WS_P4_7B)
-      p4WifiGotIp();
+      ipEvents.fetch_add(1, std::memory_order_release);
 #endif
       break;
     case ARDUINO_EVENT_WIFI_STA_DISCONNECTED: {
@@ -245,12 +277,19 @@ static void diagnoseStaFailure() {
 
 bool isWiFiConnected() {
 #if defined(BOARD_IS_WS_P4_7B)
-  if (!isWiFiOwnedByWorker()) {
-    return p4WifiOnline();
-  }
-#endif
+  return isWiFiOwnedByWorker() ? uint32_t(p4WifiAddress()) != 0 : p4WifiOnline();
+#else
   return WiFi.status() == WL_CONNECTED;
+#endif
 }
+
+#if defined(BOARD_IS_WS_P4_7B)
+IPAddress p4WifiAddress() {
+  if (staStartPending || (waitingForNewIp && ipEvents.load(std::memory_order_acquire) == ipEventsBeforeRecovery) ||
+      WiFi.status() != WL_CONNECTED || !WiFi.STA.connected() || !WiFi.STA.hasIP()) return IPAddress();
+  return WiFi.localIP();
+}
+#endif
 
 bool isAPMode() {
 #if defined(BOARD_IS_WS_P4_7B)
@@ -279,8 +318,11 @@ void getWiFiIpText(char* out, size_t size) {
     else out[0] = 0;
     return;
   }
-#endif
+  const auto ip = p4WifiAddress();
+  snprintf(out, size, "%u.%u.%u.%u", unsigned(ip[0]), unsigned(ip[1]), unsigned(ip[2]), unsigned(ip[3]));
+#else
   strlcpy(out, WiFi.localIP().toString().c_str(), size);
+#endif
 }
 
 String getAPSSID() {
@@ -319,7 +361,9 @@ void startAP() {
   if (dnsServer) dnsServer->start(53, "*", WiFi.softAPIP());
 
   apMode = true;
+#if !defined(BOARD_IS_WS_P4_7B)
   disconnectTime = 0;
+#endif
   lastStaProbe = millis();
   staProbing = false;
 
@@ -330,8 +374,8 @@ void startAP() {
 #endif
 }
 
-static void applyStaticNetworkConfig() {
-  if (netSettings.useDHCP || netSettings.staticIP[0] == '\0') return;
+static bool applyStaticNetworkConfig() {
+  if (netSettings.useDHCP || netSettings.staticIP[0] == '\0') return false;
 
   IPAddress ip, gw, sn, dns;
   bool ipOk = ip.fromString(netSettings.staticIP);
@@ -341,7 +385,7 @@ static void applyStaticNetworkConfig() {
   if (!ipOk || !gwOk || !snOk) {
     Serial.printf("Static IP config invalid, falling back to DHCP (ip=%d gw=%d sn=%d)\n",
                   (int)ipOk, (int)gwOk, (int)snOk);
-    return;
+    return false;
   }
 
   bool customDns = (netSettings.dns[0] != '\0');
@@ -366,6 +410,7 @@ static void applyStaticNetworkConfig() {
                   netSettings.staticIP, netSettings.gateway,
                   netSettings.subnet, dnsStr.c_str());
   }
+  return applied;
 }
 
 // Start (or restart) the mDNS responder so the device is reachable at
@@ -388,6 +433,7 @@ static void startMDNS() {
   }
 }
 
+#if !defined(BOARD_IS_WS_P4_7B)
 static void completeWiFiStartup() {
   Serial.printf("WiFi connected! IP: %s\n",
                 WiFi.localIP().toString().c_str());
@@ -405,7 +451,6 @@ static void completeWiFiStartup() {
 
   // Show IP screen for 1.5 seconds if enabled
   if (netSettings.showIPAtStartup) {
-#if !defined(BOARD_IS_WS_P4_7B)
     setScreenState(SCREEN_WIFI_CONNECTED);
     unsigned long ipStart = millis();
     while (millis() - ipStart < 1500) {
@@ -413,46 +458,66 @@ static void completeWiFiStartup() {
       flushFrame();  // JC3248W535: push sprite to panel during blocking loop
       delay(50);
     }
-#endif
   }
 }
+#endif
 
-static void beginStaConnectAttempt() {
+static bool beginStaConnectAttempt() {
   hookStaEvents();
   // DHCP option 12; the core applies it to the STA netif inside WiFi.mode().
   WiFi.setHostname(netSettings.hostname);
+#if defined(BOARD_IS_WS_P4_7B)
+  if (staStartPending) {
+    const esp_err_t result = esp_wifi_start();
+    if (result != ESP_OK) {
+      Serial.printf("[wifi-recovery] stage=start_retry start_rc=%d\n", int(result));
+      return false;
+    }
+    staStartPending = false;
+  }
+  if (!WiFi.STA.started() && !WiFi.STA.begin(false)) return false;
+  if (WiFi.STA.connected() && !WiFi.STA.disconnect(false, 1000)) return false;
+  waitForFreshIp();
+  WiFi.STA.setHostname(Network.getHostname());
+  if (!applyStaticNetworkConfig() && (WiFi.STA.getStatusBits() & ESP_NETIF_HAS_STATIC_IP_BIT) &&
+      !WiFi.STA.config()) return false;
+  return WiFi.STA.connect(wifiSSID, wifiPass);
+#else
   WiFi.mode(WIFI_STA);
   applyStaticNetworkConfig();
-  WiFi.begin(wifiSSID, wifiPass);
+  const auto state = WiFi.begin(wifiSSID, wifiPass);
 #if BOARD_NEEDS_WIFI_TX_LIMIT
   if (wifiTxCapped) capTxPower();
+#endif
+  return state != WL_CONNECT_FAILED;
 #endif
 }
 
 void startWiFiDuringSplash() {
 #if defined(BOARD_IS_WS_P4_7B)
-  return; // The Wi-Fi owner starts after the splash; the renderer never connects.
-#endif
+  // The Wi-Fi owner starts after the splash.
+#else
   if (strlen(wifiSSID) == 0) return;
 
   Serial.printf("WiFi: starting background connect during splash: %s\n", wifiSSID);
   beginStaConnectAttempt();
   splashStaStarted = true;
   splashStaStartMs = millis();
+#endif
 }
 
 void initWiFi() {
 #if defined(BOARD_IS_WS_P4_7B)
+  // Arduino otherwise reconnects from its event task as the owner retries.
+  WiFi.setAutoReconnect(false);
   if (strlen(wifiSSID) > 0) {
-    beginStaConnectAttempt();
-    splashStaStarted = true;
-    splashStaStartMs = millis();
-    disconnectTime = millis();
+    wifiOutage.begin(millis());
+    if (!beginStaConnectAttempt()) Serial.println("[wifi-recovery] stage=initial_connect connect=0");
+    wifiOutage.attempted(P4WifiAction::Connect, millis());
   } else {
     startAP();
   }
-  return;
-#endif
+#else
   // If we have stored credentials, try STA mode
   if (strlen(wifiSSID) > 0) {
     setScreenState(SCREEN_CONNECTING_WIFI);
@@ -536,14 +601,15 @@ void initWiFi() {
   if (strlen(wifiSSID) == 0) {
     improvSetupBegin(IMPROV_SETUP_WINDOW_MS);
   }
+#endif
 }
 
 // Return the reconnect interval for the current attempt count.
-static unsigned long reconnectInterval() {
-  if (reconnectAttempts < WIFI_BACKOFF_PHASE2_START) {
+static unsigned long reconnectInterval(unsigned attempts) {
+  if (attempts < WIFI_BACKOFF_PHASE2_START) {
     return WIFI_BACKOFF_PHASE1_MS;      // phase 1: 10s
   }
-  if (reconnectAttempts < WIFI_BACKOFF_PHASE3_START) {
+  if (attempts < WIFI_BACKOFF_PHASE3_START) {
     return WIFI_BACKOFF_PHASE2_MS;      // phase 2: 30s
   }
   return WIFI_BACKOFF_PHASE3_MS;        // phase 3: 60s, indefinite
@@ -551,132 +617,134 @@ static unsigned long reconnectInterval() {
 
 void refreshWiFiConnection() {
   if (apMode) return;
+#if defined(BOARD_IS_WS_P4_7B)
+  if (wifiOutage.active && wifiOutage.attempts && !WiFi.STA.connected()) {
+    wifiOutage.lastAttempt = millis() - reconnectInterval(wifiOutage.attempts);
+  }
+#else
   lastReconnectAttempt = 0;
   handleWiFi();
+#endif
 }
 
 #if defined(BOARD_IS_WS_P4_7B)
-void p4WifiServiceOnline() {
-  // Called by the Wi-Fi owner after GOT_IP. No display wait or NVS work here.
-  hadIpSinceBoot = true;
-  disconnectTime = 0;
-  reconnectAttempts = 0;
-  lastReconnectAttempt = 0;
-  phase3StartTime = 0;
-  fakeOnlineSince = 0;
-  fakeOnlineForces = 0;
-  noIpSince = 0;
-  stopAP(); apMode = false; staProbing = false;
+static void p4WifiServiceOnline(uint32_t ip) {
+  onlineAddress = ip;
+  waitingForNewIp = false;
+  wifiOutage.connected();
   configTzTime(netSettings.timezoneStr, "pool.ntp.org", "time.nist.gov");
   startMDNS();
+  Serial.println("[net-stage] ip_ready");
 }
-#endif
 
-#if defined(BOARD_IS_WS_P4_7B)
-// Last resort after a sustained loss of IP and multiple phase-3 retries. A
-// link that worked earlier in this boot can be recovered sooner; initial
-// setup failures retain the longer window. Never during an OTA transfer.
-void checkP4LinkDeadReboot() {
-  static constexpr P4WifiRebootPolicy policy{
-    P4_LOST_LINK_REBOOT_MS, P4_LINK_DEAD_REBOOT_MS,
-    WIFI_BACKOFF_PHASE3_START + P4_LINK_DEAD_REBOOT_MIN_ATTEMPTS
-  };
-  if (!noIpSince || !policy.due(millis() - noIpSince, reconnectAttempts,
-                                hadIpSinceBoot, isOtaAutoInProgress())) return;
-  Serial.printf("WiFi: no IP for %lus after %u reconnect attempts — rebooting to recover the hosted link\n",
-                (unsigned long)((millis() - noIpSince) / 1000), reconnectAttempts);
-  Serial.flush();
-  delay(250);
-  ESP.restart();
+void p4WifiRecoverStaleLink() {
+  // The caller confirmed the local online status twice disagreed with C6.
+  wifiOutage.begin(millis());
+  wifiOutage.stationRestartRequested = true;
+  waitForFreshIp();
 }
-#endif
 
-void recoverWiFiTransport(){
-#if defined(BOARD_IS_WS_P4_7B)
-  static uint32_t last=0;
-  if(apMode||(last&&millis()-last<60000))return;
-  last=millis();
-  Serial.println("WiFi: rebuilding associated link after repeated transport failures");
-  WiFi.disconnect(false,false);
-  WiFi.mode(WIFI_OFF);
-  beginStaConnectAttempt();
-#endif
+static void restartP4Station() {
+  const uint32_t startedAt = millis();
+  // Restart the C6 station driver over the existing Hosted SDIO transport.
+  waitForFreshIp();
+  const esp_err_t stopped = esp_wifi_stop();
+  if (stopped == ESP_OK) {
+    const uint32_t waitStarted = millis();
+    // Let ESP-NETIF stop DHCP and Arduino clear the old association first.
+    while (WiFi.STA.started() && millis() - waitStarted < 1000) delay(20);
+    staStartPending = true;
+    waitForFreshIp();
+  }
+  const bool stopEvent = !WiFi.STA.started();
+  const bool connected = beginStaConnectAttempt(); // also restarts a stopped driver
+  Serial.printf("[wifi-recovery] stage=station stop_rc=%d stop_event=%d start_pending=%d connect=%d duration=%lums\n",
+                int(stopped), int(stopEvent), int(staStartPending), int(connected),
+                (unsigned long)(millis() - startedAt));
 }
+#endif
 
 void handleWiFi() {
 #if defined(BOARD_IS_WS_P4_7B)
   if (apMode) {
     if (dnsServer) dnsServer->processNextRequest();
+    if (!wifiSSID[0] || p4OtaActive()) return;
     if (!staProbing && millis() - lastStaProbe >= WIFI_STA_PROBE_INTERVAL) {
-      WiFi.begin(wifiSSID, wifiPass);
+      if (!p4TryStartWifiRecovery()) return;
+      beginStaConnectAttempt();
       staProbing = true;
       probeStartTime = millis();
-    } else if (staProbing && millis() - probeStartTime >= WIFI_STA_PROBE_CHECK_MS) {
-      if (WiFi.status() == WL_CONNECTED) {
-        stopAP(); WiFi.mode(WIFI_STA); apMode = false; staProbing = false;
-        p4WifiServiceOnline();
+      p4FinishWifiRecovery();
+    } else if (staProbing) {
+      const bool associated = WiFi.STA.connected();
+      const uint32_t associationTime = associatedAt.load(std::memory_order_acquire);
+      const uint32_t now = millis();
+      const uint32_t ip = p4WifiAddress();
+      if (!ip && (now - probeStartTime < WIFI_STA_PROBE_CHECK_MS ||
+                  (associated && now - associationTime < P4_WIFI_DHCP_WAIT_MS)))
+        return;
+      if (!p4TryStartWifiRecovery()) return;
+      if (const uint32_t currentIp = p4WifiAddress()) {
+        if (WiFi.mode(WIFI_STA)) {
+          stopAP(); apMode = false; staProbing = false;
+          p4WifiServiceOnline(currentIp);
+        }
       } else {
         WiFi.disconnect(false); staProbing = false; lastStaProbe = millis();
       }
+      p4FinishWifiRecovery();
     }
     return;
   }
-  if (WiFi.status() == WL_CONNECTED) {
-    if (WiFi.localIP() != IPAddress(0, 0, 0, 0)) {
-      fakeOnlineSince = 0;
-      fakeOnlineForces = 0;
-      noIpSince = 0;
-      if (disconnectTime) p4WifiServiceOnline();
-      disconnectTime = 0;
+  const uint32_t ip = p4WifiAddress();
+  if (ip) {
+    if (wifiOutage.active || ip != onlineAddress) p4WifiServiceOnline(ip);
+    return;
+  }
+  if (!wifiSSID[0]) return;
+  const bool associated = WiFi.STA.connected();
+  const uint32_t associationTime = associatedAt.load(std::memory_order_acquire);
+  const uint32_t now = millis();
+  if (!wifiOutage.active) Serial.println("[wifi-recovery] stage=offline");
+  wifiOutage.begin(now);
+  static constexpr P4WifiRecoveryPolicy policy{
+    {P4_LOST_LINK_REBOOT_MS, P4_LINK_DEAD_REBOOT_MS,
+     WIFI_BACKOFF_PHASE3_START + P4_LINK_DEAD_REBOOT_MIN_ATTEMPTS},
+    P4_WIFI_DHCP_WAIT_MS, P4_WIFI_STA_RESTART_MS, P4_WIFI_STARTUP_STA_MS,
+  };
+  const auto action = policy.next(wifiOutage, now, reconnectInterval(wifiOutage.attempts),
+                                  associated, associationTime, p4OtaActive());
+  if (action == P4WifiAction::Wait || !p4TryStartWifiRecovery()) return;
+  if (const uint32_t recoveredIp = p4WifiAddress()) {
+    p4FinishWifiRecovery();
+    p4WifiServiceOnline(recoveredIp);
+    return;
+  }
+  switch (action) {
+    case P4WifiAction::Connect: {
+      const bool connected = beginStaConnectAttempt();
+      Serial.printf("[wifi-recovery] stage=connect attempt=%u reason=%u connect=%d\n",
+                    wifiOutage.attempts + 1, unsigned(staLastReason.load()), int(connected));
+      break;
+    }
+    case P4WifiAction::RestartStation:
+      restartP4Station();
+      break;
+    case P4WifiAction::Reboot: {
+      const uint32_t offlineMs = now - wifiOutage.since;
+      Serial.printf("[wifi-recovery] stage=reboot offline_ms=%lu attempts=%u station_restart_attempted=%d\n",
+                    (unsigned long)offlineMs, wifiOutage.attempts, int(wifiOutage.stationRestarted));
+      Serial.flush();
+      p4WifiRecordRestart(offlineMs, wifiOutage.attempts, wifiOutage.stationRestarted);
+      ESP.restart();
       return;
     }
-    // Fake online: the connected flag stands but the lease is gone — the
-    // hosted coprocessor stopped delivering events. A plain begin() here is
-    // not enough: after a few windows escalate to a full transport rebuild.
-    if (!fakeOnlineSince) {
-      fakeOnlineSince = millis();
-      Serial.println("WiFi: status is connected but the IP is gone — hosted link suspect");
-    }
-    if (!noIpSince) noIpSince = millis();
-    if (millis() - fakeOnlineSince >= P4_FAKE_ONLINE_RECONNECT_MS) {
-      lastReconnectAttempt = millis();
-      reconnectAttempts++;
-      fakeOnlineSince = millis();  // re-arm the window
-      if (++fakeOnlineForces >= P4_FAKE_ONLINE_REBUILD_AFTER) {
-        fakeOnlineForces = 0;
-        Serial.println("WiFi: repeated connected-but-no-IP windows, rebuilding transport");
-        recoverWiFiTransport();    // throttled to once per 60s internally
-      } else {
-        Serial.printf("WiFi: forced reconnect %u/%u under a connected-but-no-IP link\n",
-                      fakeOnlineForces, P4_FAKE_ONLINE_REBUILD_AFTER);
-        WiFi.disconnect(false);
-        WiFi.begin(wifiSSID, wifiPass);
-      }
-    }
-    checkP4LinkDeadReboot();
-    return;
+    case P4WifiAction::Wait:
+      break;
   }
-  fakeOnlineSince = 0;
-  // Keep the escalation count across our own disconnect/begin cycle. Only a
-  // successfully acquired IP proves that the connected-without-IP condition
-  // has recovered; clearing here can prevent the transport rebuild forever.
-  if (!noIpSince) noIpSince = millis();
-  if (!disconnectTime) {
-    disconnectTime = millis();
-    Serial.println("WiFi disconnected, will try to reconnect...");
-  }
-  if (!lastReconnectAttempt || millis() - lastReconnectAttempt > reconnectInterval()) {
-    lastReconnectAttempt = millis();
-    reconnectAttempts++;
-    Serial.printf("WiFi: reconnect attempt %u (interval %lus, last reason=%u)\n",
-                  reconnectAttempts, reconnectInterval() / 1000UL,
-                  (unsigned)staLastReason.load());
-    WiFi.disconnect(false);
-    WiFi.begin(wifiSSID, wifiPass);
-  }
-  checkP4LinkDeadReboot();
-  return;
-#endif
+  wifiOutage.attempted(action, millis());
+  p4FinishWifiRecovery();
+#else
   if (apMode) {
     if (dnsServer) dnsServer->processNextRequest();
 
@@ -745,7 +813,7 @@ void handleWiFi() {
 
     // Try to reconnect using the current backoff interval (non-blocking)
     if (lastReconnectAttempt == 0 ||
-        millis() - lastReconnectAttempt > reconnectInterval()) {
+        millis() - lastReconnectAttempt > reconnectInterval(reconnectAttempts)) {
       lastReconnectAttempt = millis();
       reconnectAttempts++;
 
@@ -753,7 +821,7 @@ void handleWiFi() {
                         : reconnectAttempts <= WIFI_BACKOFF_PHASE3_START ? "phase2"
                         : "phase3";
       Serial.printf("WiFi reconnect attempt %d (%s, interval %lus)\n",
-                    reconnectAttempts, phase, reconnectInterval() / 1000UL);
+                    reconnectAttempts, phase, reconnectInterval(reconnectAttempts) / 1000UL);
 
       // Record when we first enter phase 3
       if (reconnectAttempts == WIFI_BACKOFF_PHASE3_START) {
@@ -788,4 +856,5 @@ void handleWiFi() {
     lastReconnectAttempt = 0;
     phase3StartTime = 0;
   }
+#endif
 }

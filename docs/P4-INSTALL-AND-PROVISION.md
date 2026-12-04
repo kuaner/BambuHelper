@@ -78,3 +78,32 @@ Mac 也应回到同一个可信局域网。实际热点状态以设备屏幕为�
 `Full.bin`。构建需要 Python 3.10–3.14 和 PlatformIO，详见
 [硬件说明](ESP32-P4-7B.md)。手动 OTA 只能用于相同芯片版本和相同有无实景构建；
 尚未宣称完整 OTA 流程经过实机验收。
+
+## 等待网络与自动重启
+
+下述恢复阶段和 `/debug` 记录适用于采用 Arduino-ESP32 `3.3.13`、ESP-Hosted `2.13.1` 的源码构建。
+`v4.2.0` 发布版在曾经联网后，连续至少 5 分钟无 IPv4 且累计至少 13 次重试即可触发整机重启。
+
+当前源码先退避重连，每次关联成功后给 DHCP 留 30 秒。曾取得 IPv4 的看板在离线至少
+90 秒且尝试连接至少 4 次后，可尝试重启 C6 的 STA 驱动。持续无 IPv4 至少 5 分钟且累计
+至少 13 次恢复尝试后，才由固件兜底重启看板。开机后始终未取得 IPv4 时，两个时间门槛
+分别为 3 分钟和 15 分钟。以上恢复阶段复用现有的 Hosted SDIO 连接。
+新版 SDK 包含旧版共享池泄漏和 SDIO 接收计数误判的修复。[驱动版本与触发条件](P4-RUNTIME-SEQUENCE.md#sdio-接收内存)
+
+1. 恢复联网后，用屏幕显示的 IP 在浏览器打开 `/debug`。启用了门户 PIN 时先登录。
+   `uptime` 以秒计，`reset_reason` 记录复位类别。`last_wifi_recovery_restart` 出现时，
+   表示本次启动由应用的 Wi-Fi 兜底触发，并记录重启前的离线时长、尝试次数、是否尝试过
+   STA 重启、内部内存及 DMA 的空闲量和最大块、PSRAM 空闲量与分配失败计数。设备从 RTC
+   内存读取记录后清除标记。
+2. 如再次自动重启，查看重启前的串口日志。`[wifi-recovery] stage=reboot` 和下次启动的
+   `[wifi-restart] previous_boot` 对应应用兜底。`reset_reason=software` 也可能来自 SDIO
+   驱动，结合重启前的 `failed to read registers`、`SDIO slave unresponsive` 或
+   `Unrecoverable host sdio state` 排查。对比断线前后的 `[net-health]`、`[hosted-memory]`
+   和 `[tls-memory]`，看内存总量、最大连续块和分配失败次数是否持续变化。
+3. 在看板已收到打印机状态、没有进行 OTA 时，短时断开无线接入，再恢复接入。核对看板自动
+   取得 IPv4 并重新收到 MQTT 打印状态，且 `uptime` 连续增长。另一次可等串口出现
+   `stage=station` 后恢复接入，检查 STA 重启后的同一组结果。这两条恢复路径和 RTC 诊断
+   留存仍待实板验证。
+
+2026-12-04，新 SDK 的 Rev1.3 和 Rev3.1+ 实景固件均通过编译和分区容量检查。主机模拟覆盖普通断线、
+关联后等待 DHCP、STA 驱动重启、整机兜底和 OTA 期间暂停恢复。

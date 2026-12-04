@@ -20,6 +20,7 @@
 #include "p4_runtime.h"
 #include "p4_cloud_worker.h"
 #include "p4_restart_gate.h"
+#include "p4_wifi_restart.h"
 #endif
 #include "thumb_fetch.h"
 #if defined(BOARD_IS_WS_P4_7B)
@@ -172,7 +173,6 @@ static bool saveWebPrinterConfig(uint8_t) { return saveWebSettings(); }
 #define loadSlotVersionNote(label, buf, size) p4CloudSlotVersion(label, buf, size)
 #define saveAndRestart(delay) p4CommitWebSettings(delay)
 #define tasmotaInit() ((void)0)
-#define configTzTime(...) p4WifiRefreshTime()
 #define tasmotaSetPower(...) false
 #define tasmotaGetStats(...) ((void)0)
 #define tasmotaControlPlugForSlot(...) 0xFF
@@ -685,11 +685,13 @@ static void handleBrightnessPreview() {
 // Apply display settings live (no restart)
 static void handleApply() {
   webSettingsDirty = true;
+#if !defined(BOARD_IS_WS_P4_7B)
   // Snapshot timezone before parsing — only re-init NTP if it changes.
   // configTzTime() resets the SNTP sync status, which causes getLocalTime()
   // to return false for up to 60s, blanking the clock screen unnecessarily.
   char prevTz[sizeof(netSettings.timezoneStr)];
   strlcpy(prevTz, netSettings.timezoneStr, sizeof(prevTz));
+#endif
   readDisplayFromForm();
 #if defined(BOARD_IS_WS_P4_7B)
   if (!p4CommitWebSettings()) {
@@ -700,10 +702,11 @@ static void handleApply() {
   saveSettings();
 #endif
   applyDisplaySettings();
+#if !defined(BOARD_IS_WS_P4_7B)
   if (strcmp(netSettings.timezoneStr, prevTz) != 0) {
-    // P4 queues this timezone with the settings; the Wi-Fi owner applies it.
     configTzTime(netSettings.timezoneStr, "pool.ntp.org", "time.nist.gov");
   }
+#endif
   server.send(200, "text/plain", "OK");
 }
 
@@ -1011,6 +1014,18 @@ static void handleDebug() {
   doc["uptime"] = millis() / 1000;
   doc["reset_reason"] = resetReasonText(esp_reset_reason());
 #if defined(BOARD_IS_WS_P4_7B)
+  if (const auto* stats = p4WifiPreviousRestart()) {
+    JsonObject restart = doc["last_wifi_recovery_restart"].to<JsonObject>();
+    restart["offline_ms"] = stats->offlineMs;
+    restart["attempts"] = stats->attempts;
+    restart["station_restart_attempted"] = stats->stationRestartAttempted != 0;
+    restart["internal_free"] = stats->internalFree;
+    restart["internal_largest"] = stats->internalLargest;
+    restart["dma_free"] = stats->dmaFree;
+    restart["dma_largest"] = stats->dmaLargest;
+    restart["psram_free"] = stats->psramFree;
+    restart["heap_failures"] = stats->heapFailures;
+  }
   P4NetworkStatus network{}; p4HttpNetworkSnapshot(network);
   doc["rssi"] = network.rssi;
 #else
@@ -2494,6 +2509,11 @@ static bool   settingsImportOverflow = false;
 static bool   otaInProgress  = false;
 static bool   otaFirstChunk  = false;
 static String otaError       = "";
+#if defined(BOARD_IS_WS_P4_7B)
+static size_t otaUploadBytes = 0;
+static uint32_t otaRestartAt = 0;
+static bool otaRestartScheduled = false;
+#endif
 
 // A >=16 MB flash chip still running the 4 MB partition table (1.75 MB OTA
 // slots). Such a board can be repartitioned with a one-time full web-flasher
@@ -3127,17 +3147,33 @@ static void handleOtaStatus() {
 }
 #endif // ENABLE_OTA_AUTO
 
+static bool finishOtaImage(size_t uploaded) {
+  otaInProgress = false;
+  if (Update.end(true)) {
+    Serial.printf("OTA: success, %u bytes\n", unsigned(uploaded));
+    return true;
+  }
+  otaError = Update.errorString();
+  if (Update.getError() == UPDATE_ERROR_SPACE && isUnderPartitioned()) otaError += REPARTITION_HINT;
+  Serial.printf("OTA: end failed: %s\n", otaError.c_str());
+  return false;
+}
+
 static void handleOtaUpload() {
   HTTPUpload& upload = server.upload();
 
   if (upload.status == UPLOAD_FILE_START) {
     otaError = "";
+#if defined(BOARD_IS_WS_P4_7B)
+    if (!p4TryStartOta()) {
+      otaError = "The Wi-Fi link is busy. Retry after the device reconnects.";
+      return;
+    }
+    otaUploadBytes = 0;
+#endif
     otaInProgress = true;
     otaFirstChunk = true;
     Serial.printf("OTA: start, file=%s\n", upload.filename.c_str());
-#if defined(BOARD_IS_WS_P4_7B)
-    p4SetOtaActive(true);
-#endif
 
     disconnectBambuMqtt();
 
@@ -3147,7 +3183,7 @@ static void handleOtaUpload() {
       Serial.println("OTA: no OTA partition found");
       otaInProgress = false;
 #if defined(BOARD_IS_WS_P4_7B)
-      p4SetOtaActive(false);
+      p4FinishOta();
       otaMqttReinitPending = true;
 #endif
       return;
@@ -3159,7 +3195,7 @@ static void handleOtaUpload() {
       Serial.printf("OTA: begin failed: %s\n", otaError.c_str());
       otaInProgress = false;
 #if defined(BOARD_IS_WS_P4_7B)
-      p4SetOtaActive(false);
+      p4FinishOta();
       otaMqttReinitPending = true;
 #endif
       return;
@@ -3184,7 +3220,7 @@ static void handleOtaUpload() {
         Update.abort();
         otaInProgress = false;
 #if defined(BOARD_IS_WS_P4_7B)
-        p4SetOtaActive(false);
+        p4FinishOta();
         otaMqttReinitPending = true;
 #endif
         return;
@@ -3198,29 +3234,28 @@ static void handleOtaUpload() {
       Update.abort();
       otaInProgress = false;
 #if defined(BOARD_IS_WS_P4_7B)
-      p4SetOtaActive(false);
+      p4FinishOta();
       otaMqttReinitPending = true;
 #endif
     }
 
   } else if (upload.status == UPLOAD_FILE_END) {
     if (!otaInProgress) return;
-
-    if (Update.end(true)) {
-      Serial.printf("OTA: success, %u bytes\n", upload.totalSize);
-    } else {
-      otaError = Update.errorString();
-      if (Update.getError() == UPDATE_ERROR_SPACE && isUnderPartitioned())
-        otaError += REPARTITION_HINT;
-      Serial.printf("OTA: end failed: %s\n", otaError.c_str());
-    }
-    otaInProgress = false;
+#if defined(BOARD_IS_WS_P4_7B)
+    // Activate the image only after the authenticated request has finished.
+    otaUploadBytes = upload.totalSize;
+#else
+    finishOtaImage(upload.totalSize);
+#endif
 
   } else if (upload.status == UPLOAD_FILE_ABORTED) {
+#if defined(BOARD_IS_WS_P4_7B)
+    if (!otaInProgress) return;
+#endif
     Update.abort();
     otaInProgress = false;
 #if defined(BOARD_IS_WS_P4_7B)
-    p4SetOtaActive(false);
+    p4FinishOta();
 #endif
     // Client dropped the connection: handleOtaFinish() never runs for this
     // request, so request the MQTT re-init here.
@@ -3230,19 +3265,32 @@ static void handleOtaUpload() {
 }
 
 static void handleOtaFinish() {
+#if defined(BOARD_IS_WS_P4_7B)
+  if (!otaError.length()) {
+    if (!otaInProgress || !otaUploadBytes) otaError = "Incomplete firmware upload";
+    else if (!finishOtaImage(otaUploadBytes)) {
+      p4FinishOta();
+      otaMqttReinitPending = true;
+    }
+  }
+#endif
   if (otaError.length() > 0) {
     String msg = "{\"status\":\"error\",\"message\":\"" + otaError + "\"}";
     server.send(400, "application/json", msg);
     otaError = "";
-#if defined(BOARD_IS_WS_P4_7B)
-    p4SetOtaActive(false);
-#endif
+#if !defined(BOARD_IS_WS_P4_7B)
     otaMqttReinitPending = true;  // failed update means no reboot - restore MQTT
+#endif
     return;
   }
   server.send(200, "application/json",
     "{\"status\":\"ok\",\"message\":\"Update successful. Restarting...\"}");
+#if defined(BOARD_IS_WS_P4_7B)
+  otaRestartAt = millis() + 1500;
+  otaRestartScheduled = true;
+#else
   scheduleRestart(1500);
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -3530,13 +3578,22 @@ static void p4WebTask(void*) {
     p4WebRefresh();
     server.handleClient();
     ++calls;
+    // WebServer parses the entire multipart request in handleClient(). If its
+    // authenticated finish callback never ran, release the link for recovery.
+    if (p4OtaActive() && !otaRestartScheduled) {
+      Update.abort();
+      otaInProgress = false;
+      p4FinishOta();
+      otaMqttReinitPending = true;
+      Serial.println("OTA: request ended without an authenticated completion");
+    }
     ssdpTick();
     if (otaMqttReinitPending && !otaInProgress) {
       otaMqttReinitPending = false;
-      p4SetOtaActive(false);
       initBambuMqtt();
     }
-    if (pendingRestartAt && millis() >= pendingRestartAt && restartGate.take(pendingRestartTicket))
+    if (otaRestartScheduled && int32_t(millis() - otaRestartAt) >= 0) ESP.restart();
+    if (!p4OtaActive() && pendingRestartAt && millis() >= pendingRestartAt && restartGate.take(pendingRestartTicket))
       ESP.restart();
     if (millis() - lastHealth >= 10000) {
       lastHealth = millis();

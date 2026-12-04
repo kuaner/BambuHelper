@@ -14,11 +14,9 @@ extern "C" {
 #include "../host/esp_hosted_host_fw_ver.h"
 }
 
-// The adapter relies on this version's RX task, allocation and free contract.
-// Updating Arduino/Hosted requires revisiting it, rather than silently routing
-// an unknown driver's TX pool to incorrectly aligned PSRAM blocks.
-static_assert(ESP_HOSTED_VERSION_MAJOR_1 == 2 && ESP_HOSTED_VERSION_MINOR_1 == 12 &&
-              ESP_HOSTED_VERSION_PATCH_1 == 11, "Revalidate P4 Hosted RX allocation adapter");
+// Revalidate both RX task names and their aligned allocation/free calls on SDK updates.
+static_assert(ESP_HOSTED_VERSION_MAJOR_1 == 2 && ESP_HOSTED_VERSION_MINOR_1 == 13 &&
+              ESP_HOSTED_VERSION_PATCH_1 == 1, "Revalidate P4 Hosted RX allocation adapter");
 namespace {
 using Allocator = void* (*)(size_t, size_t);
 Allocator originalAllocate = nullptr;
@@ -26,10 +24,12 @@ size_t psramAlignment = 0;
 std::atomic<uint32_t> psramAllocations{0}, psramFailures{0}, largestRxRequest{0};
 
 void* allocate(size_t bytes, size_t alignment) {
-  if (bytes < 1536 || std::strcmp(pcTaskGetName(nullptr), "sdio_read") != 0)
+  if (bytes < 1536) return originalAllocate(bytes, alignment);
+  // sdio_process_rx sizes the streaming buffers from the C6 startup event.
+  // sdio_read grows them on demand, including with older C6 firmware.
+  const char* task = pcTaskGetName(nullptr);
+  if (std::strcmp(task, "sdio_process_rx") != 0 && std::strcmp(task, "sdio_read") != 0)
     return originalAllocate(bytes, alignment);
-  // Only streaming RX: changing the 1600-byte-stride TX pool would violate
-  // the P4's 128-byte PSRAM cache-line alignment for every second block.
   P4DmaBufferLayout layout;
   if (!p4DmaBufferLayout(bytes, alignment, psramAlignment, layout)) return nullptr;
   void* memory = heap_caps_aligned_alloc(layout.alignment, layout.bytes,

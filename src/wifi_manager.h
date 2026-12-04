@@ -11,11 +11,10 @@ void handleWiFi();
 // One-shot recovery for the dashboard refresh button; normal retry backoff
 // and AP fallback policy are unchanged.
 void refreshWiFiConnection();
-void recoverWiFiTransport(); // rebuild an associated but unusable P4 link
-void p4WifiServiceOnline();
 #if defined(BOARD_IS_WS_P4_7B)
 bool p4WifiUpdateSettings(const P4UiSettings& settings);
-bool p4WifiHasCredentials();
+IPAddress p4WifiAddress(); // Wi-Fi owner only, zero until STA has a usable IPv4 address
+void p4WifiRecoverStaleLink();
 #endif
 bool isWiFiConnected();
 bool isAPMode();
