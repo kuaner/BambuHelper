@@ -61,7 +61,8 @@ public:
     esp_lcd_dpi_panel_config_t dpi = {};
     dpi.dpi_clk_src = MIPI_DSI_DPI_CLK_SRC_DEFAULT;
     dpi.dpi_clock_freq_mhz = 52;
-    dpi.pixel_format = LCD_COLOR_PIXEL_FORMAT_RGB565;
+    dpi.in_color_format = LCD_COLOR_FMT_RGB565;
+    dpi.out_color_format = LCD_COLOR_FMT_RGB565;
     dpi.num_fbs = 1;
     dpi.video_timing.h_size = 1024;
     dpi.video_timing.v_size = 600;

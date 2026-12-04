@@ -46,6 +46,9 @@
 #include <ArduinoJson.h>
 #include <Update.h>
 #include "esp_ota_ops.h"
+#if ESP_IDF_VERSION_MAJOR >= 5
+#include <esp_app_desc.h>
+#endif
 #include "esp_system.h"
 #ifdef ENABLE_OTA_AUTO
 #include <HTTPUpdate.h>
@@ -3313,7 +3316,11 @@ static const esp_partition_t* rollbackCandidate(String& fwVersion, const char** 
   if (esp_ota_get_partition_description(other, &desc) != ESP_OK) {
     *reason = "the other app slot is empty"; return nullptr;
   }
+#if ESP_IDF_VERSION_MAJOR >= 5
+  const esp_app_desc_t* run = esp_app_get_description();
+#else
   const esp_app_desc_t* run = esp_ota_get_app_description();
+#endif
   if (strncmp(desc.project_name, run->project_name, sizeof(desc.project_name)) != 0) {
     *reason = "the other app slot holds something else"; return nullptr;
   }

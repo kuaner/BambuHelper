@@ -3,7 +3,7 @@
 面向 **Waveshare ESP32-P4-WIFI6-Touch-LCD-7B** 的 Bambu Lab 打印机触控看板。
 在 1024 × 600 屏幕上查看打印进度、AMS 耗材和定时更新的云端实景。看板支持简体中文和 English。
 
-[下载 v4.2.0 固件](https://github.com/kuaner/BambuHelper/releases/tag/v4.2.0) · [选择芯片版本与刷机方式](#构建与刷机)
+[下载 v4.2.1 固件](https://github.com/kuaner/BambuHelper/releases/tag/v4.2.1) · [选择芯片版本与刷机方式](#构建与刷机)
 
 这个分支按 P4 的显示、内存和交互需求独立演进，不维护原项目的小屏设备与旧版布局。
 打印机状态来自 Bambu Lab MQTT；项目不提供切片、打印控制或摄像头直播功能。
@@ -105,15 +105,15 @@ microSD、板载摄像头采集、RS485、CAN 和麦克风不属于当前看板�
 
 ## 构建与刷机
 
-使用 Python 3.10–3.14 和 PlatformIO。当前源码固定使用 pioarduino `55.03.313`、
-Arduino-ESP32 `3.3.13` 和 ESP-Hosted `2.13.1`。下表的 `v4.2.0` 发布附件使用升级前的 SDK。先确认芯片版本再选环境。
+两种芯片的构建均使用官方 SDK 配套的 ESP-Hosted `2.13.1`，包含共享 DMA 池释放和 SDIO 接收计数修复。
+普通看板使用 Arduino-ESP32 `4.0.0` / ESP-IDF `6.1.1`。下表的云实景版使用 Arduino-ESP32 `3.3.13` / ESP-IDF `5.5.6`，保留现有实景客户端需要的 Mbed TLS 3 接口。构建需要 Python 3.10–3.14 和 PlatformIO。
 
-| 芯片 / 功能 | PlatformIO 环境 | v4.2.0 发布附件 |
+| 芯片 / 功能 | PlatformIO 环境 | v4.2.1 发布附件 |
 | --- | --- | --- |
-| Rev1.3 / pre-v3，云端实景 | `ws_p4_lcd_7b_rev1_camera` | [Full.bin](https://github.com/kuaner/BambuHelper/releases/download/v4.2.0/BambuHelper-ws_p4_lcd_7b_rev1_camera-v4.2.0-Full.bin) · [ota.bin](https://github.com/kuaner/BambuHelper/releases/download/v4.2.0/BambuHelper-ws_p4_lcd_7b_rev1_camera-v4.2.0-ota.bin) |
-| Rev3.1+，云端实景 | `ws_p4_lcd_7b_camera` | [Full.bin](https://github.com/kuaner/BambuHelper/releases/download/v4.2.0/BambuHelper-ws_p4_lcd_7b_camera-v4.2.0-Full.bin) · [ota.bin](https://github.com/kuaner/BambuHelper/releases/download/v4.2.0/BambuHelper-ws_p4_lcd_7b_camera-v4.2.0-ota.bin) |
+| Rev1.3 / pre-v3，云端实景 | `ws_p4_lcd_7b_rev1_camera` | [Full.bin](https://github.com/kuaner/BambuHelper/releases/download/v4.2.1/BambuHelper-ws_p4_lcd_7b_rev1_camera-v4.2.1-Full.bin) · [ota.bin](https://github.com/kuaner/BambuHelper/releases/download/v4.2.1/BambuHelper-ws_p4_lcd_7b_rev1_camera-v4.2.1-ota.bin) |
+| Rev3.1+，云端实景 | `ws_p4_lcd_7b_camera` | [Full.bin](https://github.com/kuaner/BambuHelper/releases/download/v4.2.1/BambuHelper-ws_p4_lcd_7b_camera-v4.2.1-Full.bin) · [ota.bin](https://github.com/kuaner/BambuHelper/releases/download/v4.2.1/BambuHelper-ws_p4_lcd_7b_camera-v4.2.1-ota.bin) |
 
-可用发布页的校验文件核对下载的镜像。[SHA256SUMS.txt](https://github.com/kuaner/BambuHelper/releases/download/v4.2.0/SHA256SUMS.txt)
+可用发布页的校验文件核对下载的镜像。[SHA256SUMS.txt](https://github.com/kuaner/BambuHelper/releases/download/v4.2.1/SHA256SUMS.txt)
 
 正式发布时，在 `main` 更新 `FW_VERSION` 后推送同名 `vX.Y.Z` tag。GitHub Actions 会自动编译两种芯片版本，生成 Full / OTA 与 SHA256 校验文件，并创建 GitHub Release；无需手动上传固件。
 
@@ -148,7 +148,7 @@ HMS 提醒按当前打印机的机型筛选和查找说明。X2D 会滤掉换料
 设备网页提供只读诊断：`/status`、`/debug`、`/camera/status`，以及按需生成一帧的
 `/screen.bmp?scale=1`。桌面预览使用合成数据；`docs/images/` 中的看板图来自真实设备截图。
 
-当前源码已更新无线驱动。看板掉线后先重新连接，关联后给 DHCP 留出 30 秒。持续离线时会先尝试重启 C6 无线驱动。如果最终触发整机兜底重启，可在 `/debug` 查看当时的尝试次数和内存余量。
+`v4.2.1` 已更新无线驱动。看板掉线后先重新连接，关联后给 DHCP 留出 30 秒。持续离线时会先尝试重启 C6 无线驱动。如果最终触发整机兜底重启，可在 `/debug` 查看当时的尝试次数和内存余量。
 [无线恢复与诊断](docs/P4-INSTALL-AND-PROVISION.md#等待网络与自动重启)
 
 v4.2.0 的中英文切换、自定义标签和 12/24 小时制已通过桌面预览验证。实板切换语言和重启后恢复选择仍待实测。

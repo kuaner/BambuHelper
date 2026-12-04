@@ -4,7 +4,12 @@
 #if defined(BOARD_HAS_ES8311_AUDIO)
 
 #include <Wire.h>
+#include <esp_idf_version.h>
+#if ESP_IDF_VERSION_MAJOR >= 6
+#include <driver/i2s_std.h>
+#else
 #include <driver/i2s.h>
+#endif
 #include <math.h>
 
 namespace {
@@ -113,9 +118,36 @@ bool esRead(uint8_t reg, uint8_t& val) {
 
 // ----- I2S -----
 
+#if ESP_IDF_VERSION_MAJOR >= 6
+i2s_chan_handle_t txChannel = nullptr;
+#endif
+
 bool initI2s() {
   if (gI2sReady) return true;
 
+#if ESP_IDF_VERSION_MAJOR >= 6
+  i2s_chan_config_t channel = I2S_CHANNEL_DEFAULT_CONFIG(AUDIO_I2S_PORT, I2S_ROLE_MASTER);
+  channel.dma_desc_num = 6;
+  channel.dma_frame_num = kFramesPerChunk;
+  channel.auto_clear = true;
+  i2s_std_config_t config = {};
+  config.clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(kSampleRate);
+  config.slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO);
+  config.gpio_cfg.mclk = (gpio_num_t)AUDIO_I2S_MCLK;
+  config.gpio_cfg.bclk = (gpio_num_t)AUDIO_I2S_BCLK;
+  config.gpio_cfg.ws = (gpio_num_t)AUDIO_I2S_LRC;
+  config.gpio_cfg.dout = (gpio_num_t)AUDIO_I2S_DOUT;
+  config.gpio_cfg.din = I2S_GPIO_UNUSED;
+  esp_err_t err = i2s_new_channel(&channel, &txChannel, nullptr);
+  if (err == ESP_OK) err = i2s_channel_init_std_mode(txChannel, &config);
+  if (err == ESP_OK) err = i2s_channel_enable(txChannel);
+  if (err != ESP_OK) {
+    if (txChannel) i2s_del_channel(txChannel);
+    txChannel = nullptr;
+    Serial.printf("ES8311: I2S TX setup failed: %s\n", esp_err_to_name(err));
+    return false;
+  }
+#else
   i2s_config_t cfg = {};
   cfg.mode            = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX);
   cfg.sample_rate     = kSampleRate;
@@ -150,6 +182,7 @@ bool initI2s() {
   }
 
   i2s_zero_dma_buffer((i2s_port_t)AUDIO_I2S_PORT);
+#endif
   gI2sReady = true;
   return true;
 }
@@ -265,8 +298,12 @@ void audioTask(void*) {
   while (!gShutdownRequested) {
     fillChunk(chunk);
     size_t written = 0;
+#if ESP_IDF_VERSION_MAJOR >= 6
+    i2s_channel_write(txChannel, chunk, sizeof(chunk), &written, 50);
+#else
     i2s_write((i2s_port_t)AUDIO_I2S_PORT, chunk, sizeof(chunk),
               &written, pdMS_TO_TICKS(50));
+#endif
   }
 
   // Clean self-exit
@@ -340,8 +377,14 @@ void shutdownAudio() {
 
   // Tear down I2S
   if (gI2sReady) {
+#if ESP_IDF_VERSION_MAJOR >= 6
+    i2s_channel_disable(txChannel);
+    i2s_del_channel(txChannel);
+    txChannel = nullptr;
+#else
     i2s_zero_dma_buffer((i2s_port_t)AUDIO_I2S_PORT);
     i2s_driver_uninstall((i2s_port_t)AUDIO_I2S_PORT);
+#endif
     gI2sReady = false;
   }
 

@@ -7,8 +7,14 @@ GT911 触摸，以及通过 SDIO 连接的 ESP32-C6 无线协处理器。
 
 ## 编译与烧录
 
-使用 Python 3.10–3.14 和 PlatformIO。此板型固定在 pioarduino `55.03.313`
-和 Arduino-ESP32 `3.3.13`。两种 P4 库均包含 ESP-IDF `5.5.6`、ESP-Hosted `2.13.1` 和 esp_wifi_remote `1.6.5`。
+使用 Python 3.10–3.14 和 PlatformIO。Rev1.3 和 Rev3.1+ 都有两个构建环境。
+
+| 构建 | pioarduino | Arduino-ESP32 | ESP-IDF | ESP-Hosted |
+| --- | --- | --- | --- | --- |
+| 普通看板 | 61.04.00 | 4.0.0 | 6.1.1 | 2.13.1 |
+| 云实景（`_camera`） | 55.03.313 | 3.3.13 | 5.5.6 | 2.13.1 |
+
+两者使用各自官方预编译库中的无线驱动。实景客户端依赖 Mbed TLS 3 的接口，Arduino 4 已改用 Mbed TLS 4。
 首次构建需要下载 P4 工具链和预编译库。
 
 本机全局 `pio` 若使用 Python 3.15，可在项目内使用独立环境：
@@ -177,4 +183,4 @@ P4 新字体与机型图片只链接到两个 P4 环境；各自仍须使用对�
 `examples/arduino/libraries/GFX_Library_for_Arduino/src/databus/Arduino_ESP32DSIPanel.cpp`、
 `examples/arduino/examples/09_Audio_Playback/` 和 `examples/arduino/README_ZH.md`。
 另见[微雪官方文档](https://docs.waveshare.net/ESP32-P4-WIFI6-Touch-LCD-7B/)
-和 [pioarduino 55.03.313](https://github.com/pioarduino/platform-espressif32/releases/tag/55.03.313)。
+、[pioarduino 61.04.00](https://github.com/pioarduino/platform-espressif32/releases/tag/61.04.00) 和 [pioarduino 55.03.313](https://github.com/pioarduino/platform-espressif32/releases/tag/55.03.313)。

@@ -58,7 +58,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        env: [ws_p4_lcd_7b_rev1_camera, ws_p4_lcd_7b_camera]
+        env: [ws_p4_lcd_7b_rev1, ws_p4_lcd_7b, ws_p4_lcd_7b_rev1_camera, ws_p4_lcd_7b_camera]
     steps:
       - uses: actions/checkout@v4
 
@@ -73,9 +73,9 @@ jobs:
             ~/.platformio/packages
             ~/.platformio/platforms
             ~/.platformio/.cache
-          key: pio-${{ runner.os }}-${{ env.PIO_VERSION }}-${{ hashFiles('platformio.ini', 'boards/*.ini') }}
+          key: pio-${{ runner.os }}-${{ matrix.env }}-${{ env.PIO_VERSION }}-${{ hashFiles('platformio.ini', 'boards/*.ini') }}
           restore-keys: |
-            pio-${{ runner.os }}-${{ env.PIO_VERSION }}-
+            pio-${{ runner.os }}-${{ matrix.env }}-${{ env.PIO_VERSION }}-
 
       - name: Install PlatformIO
         run: pip install "platformio==${PIO_VERSION}"

@@ -7,7 +7,7 @@
 #include <WebServer.h>
 #include <time.h>
 #include <esp_random.h>
-#include <mbedtls/sha256.h>
+#include <mbedtls/md.h>
 #include <mbedtls/base64.h>
 #include "config.h"
 #include "web_template.h"   // extern WebServer server; webAssetCssVersion()
@@ -51,14 +51,13 @@ static bool clockOk() { return time(nullptr) > (time_t)NTP_SYNCED_EPOCH; }
 // ---------------------------------------------------------------------------
 //  Helpers
 // ---------------------------------------------------------------------------
-static void hashPin(const char* pin, const uint8_t salt[8], uint8_t out[32]) {
-  mbedtls_sha256_context c;
-  mbedtls_sha256_init(&c);
-  mbedtls_sha256_starts(&c, 0);
-  mbedtls_sha256_update(&c, salt, 8);
-  mbedtls_sha256_update(&c, (const uint8_t*)pin, strlen(pin));
-  mbedtls_sha256_finish(&c, out);
-  mbedtls_sha256_free(&c);
+static bool hashPin(const char* pin, const uint8_t salt[8], uint8_t out[32]) {
+  const size_t length = strnlen(pin, 9);
+  if (length < 4 || length > 8) return false;
+  uint8_t input[16];
+  memcpy(input, salt, 8);
+  memcpy(input + 8, pin, length);
+  return mbedtls_md(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), input, 8 + length, out) == 0;
 }
 
 static bool ctEqual(const uint8_t* a, const uint8_t* b, size_t n) {
@@ -80,8 +79,7 @@ static bool screenPinLive() {
 static bool ownPinMatches(const char* pin) {
   if (!g_hasPin) return false;
   uint8_t h[32];
-  hashPin(pin, g_salt, h);
-  return ctEqual(h, g_hash, 32);
+  return hashPin(pin, g_salt, h) && ctEqual(h, g_hash, sizeof(h));
 }
 
 static bool screenPinMatches(const char* pin) {
@@ -411,8 +409,14 @@ static void handleSetConfig() {
   bool pinChanged = false;
   if (pin.length()) {
     if (!validPinFormat(pin, 4, 8)) { server.send(400, "text/plain", "PIN must be 4-8 digits."); return; }
-    for (int i = 0; i < 8; i++) g_salt[i] = (uint8_t)(esp_random() & 0xFF);
-    hashPin(pin.c_str(), g_salt, g_hash);
+    uint8_t salt[sizeof(g_salt)], hash[sizeof(g_hash)];
+    esp_fill_random(salt, sizeof(salt));
+    if (!hashPin(pin.c_str(), salt, hash)) {
+      server.send(503, "text/plain", "Could not update PIN.");
+      return;
+    }
+    memcpy(g_salt, salt, sizeof(salt));
+    memcpy(g_hash, hash, sizeof(hash));
     g_hasPin = true;
     pinChanged = true;
   }

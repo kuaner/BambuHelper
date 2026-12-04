@@ -12,6 +12,9 @@
 #include <Preferences.h>
 #include <nvs.h>           // nvs_get_stats for the storage-usage diagnostics
 #include "esp_ota_ops.h"   // running-slot label for recordBootSlotVersion()
+#if ESP_IDF_VERSION_MAJOR >= 5
+#include <esp_app_desc.h>
+#endif
 #include <cstring>   // memcpy/memmove/strlcpy used by the UTF-8 sanitizer helpers
 #if defined(BOARD_IS_WS_P4_7B)
 #include "p4_checked_preferences.h"
@@ -1562,7 +1565,11 @@ void getNvsUsage(uint16_t& used, uint16_t& freeEntries, uint16_t& total) {
 // still matches the image actually sitting there.
 void recordBootSlotVersion() {
   const esp_partition_t* run = esp_ota_get_running_partition();
-  const esp_app_desc_t*  d   = esp_ota_get_app_description();
+#if ESP_IDF_VERSION_MAJOR >= 5
+  const esp_app_desc_t* d = esp_app_get_description();
+#else
+  const esp_app_desc_t* d = esp_ota_get_app_description();
+#endif
   if (!run || !d) return;
 
   char key[16];
