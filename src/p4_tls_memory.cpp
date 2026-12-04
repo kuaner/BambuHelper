@@ -30,7 +30,7 @@ void* allocate(size_t count, size_t elementSize) {
   // SSL record buffers and large certificate workspaces must not consume the
   // DMA-capable internal region needed by AES descriptors and the SDIO port.
   // Small crypto contexts retain the SDK's fast internal-memory policy.
-  if (bytes >= 2048) {
+  if (cacheAlignment && bytes >= 2048) {
     P4DmaBufferLayout layout;
     if (!p4DmaBufferLayout(bytes, cacheAlignment, cacheAlignment, layout)) return nullptr;
     void* memory = heap_caps_aligned_calloc(layout.alignment, 1, layout.bytes,
@@ -44,6 +44,12 @@ void* allocate(size_t count, size_t elementSize) {
   return heap_caps_calloc(count, elementSize, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
 }
 }
+
+#if defined(P4_CLOUD_CAMERA_EXPERIMENTAL)
+// The private snapshot library uses the same heap policy as network TLS.
+extern "C" void* p4CameraCryptoCalloc(size_t count, size_t size) { return allocate(count, size); }
+extern "C" void p4CameraCryptoFree(void* pointer) { heap_caps_free(pointer); }
+#endif
 
 void p4TlsMemoryStart() {
   if (cacheAlignment) return;

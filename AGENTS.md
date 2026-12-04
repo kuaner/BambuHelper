@@ -4,7 +4,7 @@
 
 - P4 看板语言在设备网页 **Print screen → P4 dashboard language / 看板语言** 中设置，随显示配置保存、导入和导出。看板文案维护在 `src/p4_dashboard_text.h`，打印阶段编号和英文名称沿用 `include/bambu_state.h`。修改文案后检查两种语言的原生预览、P4 Sans 字形、自定义仪表标签和 12/24 小时制。
 - 区分实板结果和桌面预览。发布后核对 CI 的最终结果、Release 状态和附件列表。
-- 普通看板固定 Arduino-ESP32 4.0.0 / ESP-IDF 6.1.1。云实景版固定 Arduino-ESP32 3.3.13 / ESP-IDF 5.5.6，以兼容原有 Mbed TLS 3 客户端。两者均使用各自 SDK 自带的 ESP-Hosted 2.13.1。驱动包含旧版 2.12.11 共享 DMA 池泄漏和
+- 四个 P4 环境固定 Arduino-ESP32 4.0.0、ESP-IDF 6.1.1 和 SDK 自带的 ESP-Hosted 2.13.1。云实景客户端单独链接 Mbed TLS 3.6.8，MQTT 和 HTTPS 使用 SDK 的 TLS 库。无线驱动包含旧版 2.12.11 共享 DMA 池泄漏和
   SDIO 接收计数误判的修复。无线恢复保留 SDIO，依次退避重连、尝试重启 C6 的 STA 驱动，最后才重启看板。
   本次现场重启的原因仍待确认。恢复后用 `/debug` 的 `last_wifi_recovery_restart` 字段和串口日志区分应用兜底与 SDK 重启。
   2026-12-04 Rev1.3 和 Rev3.1+ 的普通版、云实景版均编译通过，50 项固件主机测试通过。断网恢复和 RTC 诊断留存仍待实板验证。

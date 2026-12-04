@@ -113,13 +113,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
+          title="$RELEASE_TAG — ESP32-P4 cloud camera dashboard"
+          notes=(--generate-notes)
+          if [[ -f "docs/releases/$RELEASE_TAG.md" ]]; then
+            notes=(--notes-file "docs/releases/$RELEASE_TAG.md")
+            read -r heading < "docs/releases/$RELEASE_TAG.md"
+            if [[ "$heading" == '# '* ]]; then title="${heading:2}"; fi
+          fi
           gh release create "$RELEASE_TAG" \
             "firmware/$RELEASE_TAG/BambuHelper-ws_p4_lcd_7b_rev1_camera-$RELEASE_TAG-Full.bin" \
             "firmware/$RELEASE_TAG/BambuHelper-ws_p4_lcd_7b_rev1_camera-$RELEASE_TAG-ota.bin" \
             "firmware/$RELEASE_TAG/BambuHelper-ws_p4_lcd_7b_camera-$RELEASE_TAG-Full.bin" \
             "firmware/$RELEASE_TAG/BambuHelper-ws_p4_lcd_7b_camera-$RELEASE_TAG-ota.bin" \
             "firmware/$RELEASE_TAG/SHA256SUMS.txt" \
-            --title "$RELEASE_TAG — ESP32-P4 cloud camera dashboard" \
-            --generate-notes \
+            --title "$title" \
+            "${notes[@]}" \
             --verify-tag \
             --latest

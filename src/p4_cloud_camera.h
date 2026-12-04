@@ -32,6 +32,7 @@ struct P4CameraResult {
   bambu_camera::SnapshotDiagnostics snapshotDiagnostics{};
   char jobName[128]={};
 };
+bool p4CameraBuildProof(const P4CameraAccount& account, String& certId, String& proof, P4CameraResult& result);
 P4CameraResult p4CaptureCloudSnapshotFromAccount(const P4CameraAccount& account,
                                                BambuVector<uint8_t>& jpeg);
 void p4FetchCloudJobName(const P4CameraAccount& account,P4CameraResult& result);

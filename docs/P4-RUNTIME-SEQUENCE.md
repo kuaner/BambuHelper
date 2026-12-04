@@ -165,7 +165,7 @@ sequenceDiagram
   Note over O: 寄存器读写和发送分配沿用 SDK 接口
 ```
 
-普通看板使用 Arduino 4.0.0，云实景版使用 Arduino 3.3.13。两种芯片的官方 SDK 均配套 ESP-Hosted 2.13.1，启用 SDIO 流式接收和双缓冲，关闭了 Hosted 内存池。
+普通看板和云实景版均使用 Arduino-ESP32 4.0.0。两种芯片的官方 SDK 均配套 ESP-Hosted 2.13.1，启用 SDIO 流式接收和双缓冲，关闭了 Hosted 内存池。
 C6 上报发送队列深度时，`sdio_process_rx` 在握手阶段分配接收缓冲。旧 C6 固件可能省略该字段，
 此时 `sdio_read` 在运行中按需分配。两条路径中至少 1536 字节的缓冲优先使用 DMA 可访问的 PSRAM，
 按运行时查询的缓存行大小对齐，沿用 SDK 的 `free()`。更新 SDK 时需重新核对调用线程与分配、释放接口。

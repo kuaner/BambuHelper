@@ -105,8 +105,8 @@ microSD、板载摄像头采集、RS485、CAN 和麦克风不属于当前看板�
 
 ## 构建与刷机
 
-两种芯片的构建均使用官方 SDK 配套的 ESP-Hosted `2.13.1`，包含共享 DMA 池释放和 SDIO 接收计数修复。
-普通看板使用 Arduino-ESP32 `4.0.0` / ESP-IDF `6.1.1`。下表的云实景版使用 Arduino-ESP32 `3.3.13` / ESP-IDF `5.5.6`，保留现有实景客户端需要的 Mbed TLS 3 接口。构建需要 Python 3.10–3.14 和 PlatformIO。
+普通看板和下表的云实景版均使用 **Arduino-ESP32 `4.0.0`、ESP-IDF `6.1.1` 和官方配套的 ESP-Hosted `2.13.1`**。无线驱动包含共享 DMA 池释放和 SDIO 接收计数修复。
+从源码构建需要 Python 3.10–3.14 和 PlatformIO。云实景版还需要 Git、CMake 和 Ninja 来编译实景客户端使用的 Mbed TLS `3.6.8`。MQTT 和 HTTPS 使用 SDK 自带的 TLS 库。
 
 | 芯片 / 功能 | PlatformIO 环境 | v4.2.1 发布附件 |
 | --- | --- | --- |

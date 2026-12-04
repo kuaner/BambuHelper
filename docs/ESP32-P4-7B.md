@@ -7,15 +7,9 @@ GT911 触摸，以及通过 SDIO 连接的 ESP32-C6 无线协处理器。
 
 ## 编译与烧录
 
-使用 Python 3.10–3.14 和 PlatformIO。Rev1.3 和 Rev3.1+ 都有两个构建环境。
+使用 Python 3.10–3.14 和 PlatformIO。Rev1.3 和 Rev3.1+ 的普通版及云实景版均固定 pioarduino `61.04.00`、Arduino-ESP32 `4.0.0` 和 ESP-IDF `6.1.1`，并链接对应芯片官方预编译库中的 ESP-Hosted `2.13.1`。
 
-| 构建 | pioarduino | Arduino-ESP32 | ESP-IDF | ESP-Hosted |
-| --- | --- | --- | --- | --- |
-| 普通看板 | 61.04.00 | 4.0.0 | 6.1.1 | 2.13.1 |
-| 云实景（`_camera`） | 55.03.313 | 3.3.13 | 5.5.6 | 2.13.1 |
-
-两者使用各自官方预编译库中的无线驱动。实景客户端依赖 Mbed TLS 3 的接口，Arduino 4 已改用 Mbed TLS 4。
-首次构建需要下载 P4 工具链和预编译库。
+实景版还需要 Git、CMake 和 Ninja。首次构建时 PlatformIO 获取固定版本的 Mbed TLS `3.6.8`，以独立的符号名称编译实景客户端依赖的接口。MQTT 和 HTTPS 使用 SDK 自带的 Mbed TLS 4。
 
 本机全局 `pio` 若使用 Python 3.15，可在项目内使用独立环境：
 
@@ -40,7 +34,7 @@ pio device monitor -b 115200 --port /dev/你的串口
 ```
 
 Rev1.3 将上述环境名称替换为 `ws_p4_lcd_7b_rev1_camera`。串口按本机实际设备修改，
-使用板载 USB-Serial/JTAG 烧录连接。Arduino 日志和 Improv 配网使用同一 USB 串口。
+板载 USB-Serial/JTAG 可用于分段烧录。Rev1.3 云实景版的 Arduino 日志和 Improv 配网走 UART0（板载 USB 转串口），其余三个构建走原生 USB-Serial/JTAG。
 
 生成可分发的固件：
 
