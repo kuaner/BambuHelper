@@ -41,7 +41,7 @@ def main():
     if not image.is_file():
         sys.exit(f"::error::{image} not found")
 
-    p4 = env in ("ws_p4_lcd_7b_rev1_camera", "ws_p4_lcd_7b_camera")
+    p4 = env in ("ws_p4_lcd_7b", "ws_p4_lcd_7b_rev1", "ws_p4_lcd_7b_camera", "ws_p4_lcd_7b_rev1_camera")
     shipped = p4 or env in release.WEB_FLASHER_BOARDS
     size = image.stat().st_size
     if p4:
