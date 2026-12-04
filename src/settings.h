@@ -76,6 +76,17 @@ static const uint8_t GAUGE_SLOT_MAX = GAUGE_SLOT_COUNT + PORTRAIT_EXTRA_COUNT;  
 inline const char* gaugeLabelOr(const char* override_, const char* def) {
   return (override_ && override_[0]) ? override_ : def;
 }
+// A per-side override wins. A custom shared nozzle name carries the R/L
+// suffix. The caller supplies the built-in label for this side and language.
+inline const char* nozzleGaugeLabel(const GaugeLabels& labels, char side, const char* fallback,
+                                    char (&buf)[GAUGE_LABEL_LEN + 4]) {
+  if (side != 'R' && side != 'L') return gaugeLabelOr(labels.nozzle, fallback);
+  const char* specific = side == 'R' ? labels.nozzleRight : labels.nozzleLeft;
+  if (specific[0]) return specific;
+  if (!labels.nozzle[0]) return fallback;
+  snprintf(buf, sizeof(buf), "%s %c", labels.nozzle, side);
+  return buf;
+}
 void sanitizeGaugeLabel(const char* in, char* out, size_t outLen);
 // Backlight GPIO in effect: BACKLIGHT_PIN, the portal pin on runtime boards, or -1.
 int8_t activeBacklightPin();

@@ -12,19 +12,22 @@ CMake can be supplied by Homebrew. Then run from the repository root:
 ```sh
 cmake -S tools/p4_preview -B .cache/p4-preview-build
 cmake --build .cache/p4-preview-build -j 8
-TZ=Asia/Shanghai .cache/p4-preview-build/p4_preview .cache/p4-preview
+TZ=Asia/Shanghai .cache/p4-preview-build/p4_preview .cache/p4-preview/zh-CN zh-CN
+TZ=Asia/Shanghai .cache/p4-preview-build/p4_preview .cache/p4-preview/en en
 ```
 
 Output is portable PPM. Convert with Pillow, ImageMagick or macOS `sips`:
 
 ```sh
-sips -s format png .cache/p4-preview/dashboard-demo.ppm \
-  --out .cache/p4-preview/dashboard-demo.png
+sips -s format png .cache/p4-preview/en/dashboard-printer.ppm \
+  --out .cache/p4-preview/en/dashboard-printer.png
 ```
 
 The executable exercises home, detail tabs, AMS navigation, zero humidity,
 external spool, disconnected/unknown values, long Chinese titles, overflow AMS
-HT, A1 and alert scrolling. It uses assertions for navigation outcomes. Runtime
+HT, A1 and alert scrolling. Each language also renders a 12-hour dashboard and
+standby print card, and a custom Polish gauge label. With no language argument
+the preview uses the original Chinese sample. It uses assertions for navigation outcomes. Runtime
 integration, physical GT911 orientation, Wi-Fi and real display timing still
 require hardware verification. GT911 I2C and gesture cancellation are covered
 separately by `python3 -m unittest discover -s tests -v`.

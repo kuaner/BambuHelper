@@ -209,6 +209,9 @@ void defaultDisplaySettings(DisplaySettings& ds) {
   ds.cyd32eVariant = false;
   ds.backlightPin = 0;
   ds.roundSkin = 0;
+#if defined(BOARD_IS_WS_P4_7B)
+  ds.dashboardLanguage = P4Language::English;
+#endif
 #if defined(DISPLAY_1024x600)
   ds.cardStyle = 1;  // big screen starts with task name, AMS and temperatures
 #else
@@ -633,6 +636,11 @@ void loadSettings() {
   if (dispSettings.roundSkin > 2) dispSettings.roundSkin = 0;
   dispSettings.cardStyle = prefs.getUChar("dsp_card", def.cardStyle);
   if (dispSettings.cardStyle > 1) dispSettings.cardStyle = 0;
+#if defined(BOARD_IS_WS_P4_7B)
+  // Configured P4s predating the selector used a Chinese dashboard.
+  const auto previousLanguage = prefs.isKey("dsp_card") ? P4Language::SimplifiedChinese : def.dashboardLanguage;
+  dispSettings.dashboardLanguage = p4LanguageFromTag(prefs.getString("p4_lang", "").c_str(), previousLanguage);
+#endif
   dispSettings.cardLeft = prefs.getUChar("dsp_cleft", def.cardLeft);
   if (dispSettings.cardLeft > 2) dispSettings.cardLeft = 0;
   dispSettings.cardBottom = prefs.getUChar("dsp_cbot", def.cardBottom);
@@ -1085,6 +1093,9 @@ void saveSettings() {
   prefs.putUChar("dsp_blpin", dispSettings.backlightPin);
   prefs.putUChar("dsp_rskin", dispSettings.roundSkin);
   prefs.putUChar("dsp_card", dispSettings.cardStyle);
+#if defined(BOARD_IS_WS_P4_7B)
+  prefs.putString("p4_lang", p4LanguageTag(dispSettings.dashboardLanguage));
+#endif
   prefs.putUChar("dsp_cleft", dispSettings.cardLeft);
   prefs.putUChar("dsp_cbot", dispSettings.cardBottom);
   prefs.putUChar("dsp_crdy", dispSettings.cardReady);

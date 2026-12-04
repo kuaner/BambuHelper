@@ -1,5 +1,6 @@
 #include "portal_auth.h"
 #include "display_ui.h"
+#include "timezones.h"
 #include "display_p4.h"
 #include "display_gauges.h"
 #include "display_split.h"
@@ -786,17 +787,7 @@ void leaveManualClockStandby() {
 // the R/L suffix. Returns a static buffer (synchronous draw, one label at a time).
 const char* nozzleSideLabel(char side) {
   static char buf[GAUGE_LABEL_LEN + 4];
-  const char* base = gaugeLabelOr(gaugeLabels.nozzle, "Nozzle");
-  if (side == 'R') {
-    if (gaugeLabels.nozzleRight[0]) { strlcpy(buf, gaugeLabels.nozzleRight, sizeof(buf)); return buf; }
-    snprintf(buf, sizeof(buf), "%s R", base); return buf;
-  }
-  if (side == 'L') {
-    if (gaugeLabels.nozzleLeft[0]) { strlcpy(buf, gaugeLabels.nozzleLeft, sizeof(buf)); return buf; }
-    snprintf(buf, sizeof(buf), "%s L", base); return buf;
-  }
-  strlcpy(buf, base, sizeof(buf));
-  return buf;
+  return nozzleGaugeLabel(gaugeLabels, side, side == 'R' ? "Nozzle R" : side == 'L' ? "Nozzle L" : "Nozzle", buf);
 }
 
 static const char* nozzleLabel(const BambuState& s) {
@@ -1885,16 +1876,7 @@ bool formatFinishClock(char* buf, size_t n, const BambuState& s) {
   time_t stamp = (time_t)s.finishEpoch;
   struct tm ft;
   localtime_r(&stamp, &ft);
-  int hour = ft.tm_hour;
-  if (netSettings.use24h) {
-    snprintf(buf, n, "%02d:%02d", hour, ft.tm_min);
-  } else {
-    // Uppercase AM/PM to match every other 12h renderer (clock screen, ETA line)
-    const char* ampm = hour < 12 ? "AM" : "PM";
-    hour %= 12;
-    if (hour == 0) hour = 12;
-    snprintf(buf, n, "%d:%02d %s", hour, ft.tm_min, ampm);
-  }
+  formatLocalClock(buf, n, ft, netSettings.use24h);
   return true;
 }
 

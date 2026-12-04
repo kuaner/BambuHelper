@@ -590,6 +590,19 @@ R"rawliteral(
     <div class="card-head"><div><h3>Style</h3><p>Which gauges show is set per printer under <a href="#" onclick="loadSection('printer');return false">Printer &rarr; Gauge Layout</a>.</p></div></div>
 %ROUND_SKIN_ROW%
 %CARD_SKIN_ROW%
+)rawliteral"
+#if defined(BOARD_IS_WS_P4_7B)
+R"rawliteral(
+    <div class="field">
+      <label for="dashboardLanguage">P4 dashboard language / 看板语言</label>
+      <select id="dashboardLanguage">
+        <option value="en" lang="en" %P4_LANG_EN%>English</option>
+        <option value="zh-CN" lang="zh-CN" %P4_LANG_ZH%>简体中文</option>
+      </select>
+    </div>
+)rawliteral"
+#endif
+R"rawliteral(
     <label class="check-row">
       <input type="checkbox" id="abar" value="1" %ABAR% onchange="toggleSetting('abar',this.checked)">
       <label for="abar">Animated progress bar (shimmer effect)</label>

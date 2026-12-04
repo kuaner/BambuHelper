@@ -3,6 +3,8 @@
 #include "display_p4.h"
 #if defined(BOARD_IS_WS_P4_7B)
 #include "fonts.h"
+#include "p4_dashboard_text.h"
+#include "timezones.h"
 #include "hms_lookup.h"
 #include "settings.h"    // dispSettings.hmsSeverityAll — the alert-visibility bar
 #include "p4_printer_artwork.h"
@@ -15,6 +17,28 @@
 
 namespace {
 using namespace p4ui;
+namespace msg = p4text;
+const char* tr(const msg::Message& message) {
+  return message.in(dispSettings.dashboardLanguage);
+}
+const char* dashboardStage(const BambuState& state) {
+  return dispSettings.dashboardLanguage == P4Language::SimplifiedChinese
+    ? runningStageLabel<true>(state) : runningStageLabel(state);
+}
+const char* dashboardJobName(const PrinterSlot& printer, char (&cloudName)[128]) {
+#if defined(P4_CLOUD_CAMERA_EXPERIMENTAL)
+  if (p4CameraJobName(printer, cloudName, sizeof(cloudName))) return cloudName;
+#endif
+  const char* name = dispSettings.dashboardLanguage == P4Language::SimplifiedChinese
+    ? jobDisplayName<true>(printer.state) : jobDisplayName(printer.state);
+  return name[0] ? name : tr(msg::WaitingForJob);
+}
+const char* progressLabel() { return gaugeLabelOr(gaugeLabels.progress, tr(msg::Progress)); }
+const char* dashboardNozzle(char side = 0) {
+  static char name[GAUGE_LABEL_LEN + 4];
+  const auto& fallback = side == 'R' ? msg::RightNozzle : side == 'L' ? msg::LeftNozzle : msg::Nozzle;
+  return nozzleGaugeLabel(gaugeLabels, side, tr(fallback), name);
+}
 constexpr uint16_t rgb(unsigned c) { return ((c >> 8) & 0xf800) | ((c >> 5) & 0x7e0) | ((c >> 3) & 0x1f); }
 constexpr uint16_t BG = rgb(0x111416), FG = rgb(0xf3f7f5), MUTED = rgb(0xbec7ce);
 constexpr uint16_t GREEN = rgb(0x65d9a8), LINE = rgb(0x3c464e), SURFACE = rgb(0x1e2327);
@@ -90,18 +114,10 @@ public:
   }
 };
 const char* stateName(const BambuState& s, bool networkOnline) {
-  if (!networkOnline) return "网络重连中";
-  if (!s.connected) return "打印机重连中";
-  if (s.awaitingPrintStatus) return "等待打印机数据";
-  switch (s.gcodeStateId) {
-    case GCODE_RUNNING: return "正在打印";
-    case GCODE_PAUSE: return "打印已暂停";
-    case GCODE_PREPARE: return "准备打印";
-    case GCODE_FINISH: return "打印完成";
-    case GCODE_FAILED: return "打印已停止";
-    case GCODE_IDLE: return "已就绪";
-    default: return "等待打印机数据";
-  }
+  if (!networkOnline) return tr(msg::ReconnectNetwork);
+  if (!s.connected) return tr(msg::ReconnectPrinter);
+  if (s.awaitingPrintStatus) return tr(msg::WaitingForData);
+  return msg::printState(s, dispSettings.dashboardLanguage, tr(msg::WaitingForData));
 }
 uint16_t accent(const BambuState& s) {
   if (!s.connected || s.awaitingPrintStatus) return MUTED;
@@ -149,30 +165,39 @@ void drawP4Progress(lgfx::LovyanGFX& g, int x, int y, int width,
 namespace {
 bool known(const BambuState& s, uint32_t flag) { return (s.p4Known & flag) != 0; }
 void duration(char* out, size_t n, uint16_t minutes) {
-  if (minutes >= 60) snprintf(out, n, "%u小时 %02u分", minutes / 60, minutes % 60);
-  else snprintf(out, n, "%u分钟", minutes);
+  if (minutes >= 60) snprintf(out, n, tr(msg::HoursMinutes), minutes / 60, minutes % 60);
+  else snprintf(out, n, tr(msg::Minutes), minutes);
+}
+void dashboardTime(char* out, size_t size, time_t stamp, bool seconds = false) {
+  struct tm local{};
+  if (!stamp || !localtime_r(&stamp, &local)) {
+    snprintf(out, size, "--:--");
+    return;
+  }
+  formatLocalClock(out, size, local, netSettings.use24h, seconds);
 }
 const char* speedName(uint8_t speed) {
   switch (speed) {
-    case 1: return "静音 50%"; case 2: return "标准 100%";
-    case 3: return "运动 124%"; case 4: return "狂暴 166%";
+    case 1: return tr(msg::Silent); case 2: return tr(msg::Standard);
+    case 3: return tr(msg::Sport); case 4: return tr(msg::Ludicrous);
     default: return "—";
   }
 }
 const char* wifiQuality(int rssi) {
   if (rssi >= 0) return "—";
-  return rssi >= -50 ? "Wi-Fi 极佳" : rssi >= -65 ? "Wi-Fi 良好" : rssi >= -75 ? "Wi-Fi 一般" : "Wi-Fi 较弱";
+  return rssi >= -50 ? tr(msg::WifiExcellent) : rssi >= -65 ? tr(msg::WifiGood) : rssi >= -75 ? tr(msg::WifiFair) : tr(msg::WifiWeak);
 }
 
 void header(Canvas& cv, const PrinterSlot& p, const P4DashboardView& v, time_t now, const char* deviceIp) {
   char name[100];
-  snprintf(name, sizeof(name), "%s · %s", p.config.name[0] ? p.config.name : "打印机", modelFor(p.config).name);
+  snprintf(name, sizeof(name), "%s · %s", p.config.name[0] ? p.config.name : tr(msg::Printer), modelFor(p.config).name);
   constexpr int headerAxis = 38;
   int end = LEFT + cv.text(name, LEFT, headerAxis, 320, FG, FONT_CJK, 1, BG, true);
-  if (deviceIp && deviceIp[0]) cv.text(deviceIp, end + 28, headerAxis, std::max(0, 784 - end - 28), MUTED, FONT_CJK, 1, BG, true);
+  const int clockX = netSettings.use24h ? 754 : 708;
+  if (deviceIp && deviceIp[0]) cv.text(deviceIp, end + 28, headerAxis, clockX - end - 40, MUTED, FONT_CJK, 1, BG, true);
   char clock[16] = "--:--";
-  if (now > 1700000000) { struct tm local; localtime_r(&now, &local); strftime(clock, sizeof(clock), "%H:%M", &local); }
-  cv.text(clock, 754, 22, 94, FG, FONT_BODY_2X, .85f);
+  if (now > 1700000000) dashboardTime(clock, sizeof(clock), now);
+  cv.text(clock, clockX, 22, CLOCK_STANDBY_X - 22 - clockX, FG, FONT_BODY_2X, .85f);
   // Manual clock standby. The 28px hit target matches the other top icons.
   cv.g.drawCircle(CLOCK_STANDBY_X, 38, 12, FG);
   cv.g.drawLine(CLOCK_STANDBY_X, 38, CLOCK_STANDBY_X, 29, FG);
@@ -243,28 +268,34 @@ void printerPanel(Canvas& cv, const PrinterSlot& p, const P4DashboardView& view,
   if(view.showCamera){
     showPrinter=false;
     if(!drawP4Camera(cv.g,p,IMAGE_X,IMAGE_Y)) {
-      cv.text(p4CameraBusy()?"正在获取实景":"实景暂未就绪",LEFT+PANEL_W/2,
+      cv.text(p4CameraBusy()?tr(msg::FetchingImage):tr(msg::NoImage),LEFT+PANEL_W/2,
               IMAGE_Y+IMAGE_CONTENT_H/2,IMAGE_W,DIM,FONT_P4_CN_SMALL,1,PAPER,true,true);
     }
     P4CameraTiming timing;
     p4CameraTiming(p,timing);
-    auto clockText=[](time_t stamp,char* out,size_t capacity) {
-      tm local{};
-      if (stamp && localtime_r(&stamp,&local)) strftime(out,capacity,"%H:%M:%S",&local);
-      else snprintf(out,capacity,"暂无");
-    };
-    char captured[32],stamp[32],line[112];
-    clockText(timing.capturedAt,captured,sizeof(captured));
+    char captured[24], stamp[24];
+    if (timing.capturedAt) dashboardTime(captured, sizeof(captured), timing.capturedAt, true);
+    else strlcpy(captured, tr(msg::NoCapture), sizeof(captured));
     const char* next=nullptr;
-    if(timing.busy) next="正在更新";
-    else if(!timing.automatic) next="已关闭";
-    else if(!strcmp(timing.blockedBy,"network")) next="等待网络";
-    else if(!strcmp(timing.blockedBy,"mqtt")) next="等待打印机";
-    else if(timing.blockedBy[0]) next="等待就绪";
-    else if(!timing.nextUpdateAt || timing.nextUpdateAt<=now) next="即将更新";
-    if(!next) {clockText(timing.nextUpdateAt,stamp,sizeof(stamp));next=stamp;}
-    snprintf(line,sizeof(line),"获取 %s  下次 %s",captured,next);
-    cv.text(line,LEFT+PANEL_W/2-10,IMAGE_META_Y,IMAGE_W,DIM,FONT_P4_CN_SMALL,1,PAPER,true,true);
+    if(timing.busy) next=tr(msg::Updating);
+    else if(!timing.automatic) next=tr(msg::Off);
+    else if(!strcmp(timing.blockedBy,"network")) next=tr(msg::WaitNetwork);
+    else if(!strcmp(timing.blockedBy,"mqtt")) next=tr(msg::WaitPrinter);
+    else if(timing.blockedBy[0]) next=tr(msg::WaitReady);
+    else if(!timing.nextUpdateAt || timing.nextUpdateAt<=now) next=tr(msg::Soon);
+    if (!next) { dashboardTime(stamp, sizeof(stamp), timing.nextUpdateAt, true); next = stamp; }
+    char lastLine[48], nextLine[48], line[100];
+    snprintf(lastLine, sizeof(lastLine), tr(msg::CapturedAt), captured);
+    snprintf(nextLine, sizeof(nextLine), tr(msg::NextCapture), next);
+    snprintf(line, sizeof(line), "%s  %s", lastLine, nextLine);
+    cv.g.setFont(cachedFont(FONT_P4_CN_SMALL));
+    const int center = IMAGE_X + IMAGE_W/2;
+    if (cv.g.textWidth(line) <= IMAGE_W) {
+      cv.text(line,center,IMAGE_META_Y,IMAGE_W,DIM,FONT_P4_CN_SMALL,1,PAPER,true,true);
+    } else {
+      cv.text(lastLine,center,IMAGE_META_Y,IMAGE_W,DIM,FONT_P4_CN_SMALL,1,PAPER,true,true);
+      cv.text(nextLine,center,IMAGE_META_Y+23,IMAGE_W,DIM,FONT_P4_CN_SMALL,1,PAPER,true,true);
+    }
   }
 #endif
   if(showPrinter&&art.getBuffer())art.pushSprite(&cv.g,IMAGE_X,IMAGE_Y);
@@ -280,54 +311,55 @@ void printerPanel(Canvas& cv, const PrinterSlot& p, const P4DashboardView& view,
   auto productText = [&](const char* value,int x,int y,int width,uint16_t color) {
     cv.text(value,x,y,width,color,FONT_P4_CN_SMALL,1,PAPER,true);
   };
-  productText("网络",42,networkY,68,DIM);
+  productText(tr(msg::Network),42,networkY,68,DIM);
   productText(wifiQuality(s.wifiSignal),110,networkY,IMAGE_X+IMAGE_W-110,INK);
-  productText("速度",42,speedY,68,DIM);
+  productText(tr(msg::Speed),42,speedY,68,DIM);
   productText(speedName(s.speedLevel),110,speedY,IMAGE_X+IMAGE_W-110,INK);
-  productText("喷嘴",42,nozzleY,68,DIM);
+  productText(dashboardNozzle(),42,nozzleY,68,DIM);
   char nozzle[24] = "—";
   const unsigned nozzleId = s.activeNozzle > 1 ? 0 : s.activeNozzle;
   const float diameter = s.nozzleDiameterN[nozzleId] > 0 ? s.nozzleDiameterN[nozzleId] : s.nozzleDiameter;
   if (diameter > 0) snprintf(nozzle, sizeof(nozzle), "%.1f mm", diameter);
   const char* rawType = s.nozzleTypeN[nozzleId][0] ? s.nozzleTypeN[nozzleId] : s.nozzleType;
-  const char* type = strcmp(rawType, "hardened_steel") == 0 ? "硬化钢" : strcmp(rawType, "stainless_steel") == 0 ? "不锈钢" : rawType;
+  const char* type = strcmp(rawType, "hardened_steel") == 0 ? tr(msg::HardenedSteel) : strcmp(rawType, "stainless_steel") == 0 ? tr(msg::StainlessSteel) : rawType;
   if (strlen(rawType) >= 4 && rawType == type) {
-    if (rawType[2]=='0' && rawType[3]=='0') type="不锈钢";
-    else if (rawType[2]=='0' && rawType[3]=='1') type="硬化钢";
-    else if (rawType[2]=='0' && rawType[3]=='5') type="碳化钨";
+    if (rawType[2]=='0' && rawType[3]=='0') type=tr(msg::StainlessSteel);
+    else if (rawType[2]=='0' && rawType[3]=='1') type=tr(msg::HardenedSteel);
+    else if (rawType[2]=='0' && rawType[3]=='5') type=tr(msg::TungstenCarbide);
   }
   char nozzleLine[96];
-  snprintf(nozzleLine, sizeof(nozzleLine), "%s  %s", nozzle, type[0] ? type : "规格未上报");
+  snprintf(nozzleLine, sizeof(nozzleLine), "%s  %s", nozzle, type[0] ? type : tr(msg::NoNozzleType));
   productText(nozzleLine,110,nozzleY,IMAGE_X+IMAGE_W-110,INK);
-  productText("风扇",42,fanY,68,DIM);
+  productText(tr(msg::Fans),42,fanY,68,DIM);
   const uint8_t values[] = {s.coolingFanPct,s.auxFanPct,s.chamberFanPct};
   const uint32_t flags[] = {P4_PART_FAN,P4_AUX_FAN,P4_CHAMBER_FAN};
-  const char* labels[] = {"部件","辅助","腔体"};
+  const char* labels[] = {gaugeLabelOr(gaugeLabels.partFan, tr(msg::PartFan)),
+                          gaugeLabelOr(gaugeLabels.auxFan, tr(msg::AuxFan)),
+                          gaugeLabelOr(gaugeLabels.chamberFan, tr(msg::Chamber))};
   for (int i=0;i<(model.fans?3:1);++i) {
     char b[16];
     if (known(s,flags[i])) snprintf(b,sizeof(b),"%u%%",values[i]); else snprintf(b,sizeof(b),"—");
     productText(b,110+i*65,fanY,65,INK);
-    productText(labels[i],110+i*65,fanLabelY,65,DIM);
+    const int labelX = 110 + i*65;
+    const int labelWidth = i == 2 || !model.fans ? IMAGE_X + IMAGE_W - labelX : 65;
+    cv.text(labels[i],labelX,fanLabelY,labelWidth,DIM,FONT_P4_CN_SMALL,dispSettings.smallLabels ? .8f : 1,PAPER,true);
   }
 }
 
 void temperature(Canvas& cv, const char* name, float value, float target, bool hasValue,
                  bool hasTarget, int x, int width, bool active) {
-  cv.text(name,x,301,width,active?GREEN:MUTED,FONT_P4_CN_SMALL,1,BG,true);
+  cv.text(name,x,301,width,active?GREEN:MUTED,FONT_P4_CN_SMALL,dispSettings.smallLabels ? .8f : 1,BG,true);
   char b[48]; if (hasValue) snprintf(b, sizeof(b), "%.0f°", value); else snprintf(b, sizeof(b), "—");
   cv.text(b,x-1,345,width,FG,FONT_P4_VALUE,.85f,BG,true);
-  if (!hasTarget) snprintf(b, sizeof(b), "实时温度");
-  else if (target <= 0) snprintf(b, sizeof(b), "未加热");
-  else snprintf(b, sizeof(b), "目标 %.0f°", target);
+  if (!hasTarget) strlcpy(b, tr(msg::LiveTemp), sizeof(b));
+  else if (target <= 0) strlcpy(b, tr(msg::Unheated), sizeof(b));
+  else snprintf(b, sizeof(b), tr(msg::TargetTemp), target);
   cv.text(b,x,375,width,MUTED,FONT_P4_CN_SMALL,1,BG,true);
 }
 void job(Canvas& cv, const PrinterSlot& p, time_t now, bool networkOnline, uint32_t progressPhase) {
   const auto& s = p.state;
-  char taskName[128]={};
-#if defined(P4_CLOUD_CAMERA_EXPERIMENTAL)
-  p4CameraJobName(p,taskName,sizeof(taskName));
-#endif
-  const char* stage = runningStageLabel(s);
+  char taskName[128];
+  const char* stage = dashboardStage(s);
   const char* status = (!networkOnline || !s.connected || s.awaitingPrintStatus) ? stateName(s,networkOnline) :
                        stage ? stage : s.gcodeStateId != GCODE_RUNNING ? stateName(s,networkOnline) : nullptr;
   int titleWidth = RIGHT - CONTENT;
@@ -337,7 +369,7 @@ void job(Canvas& cv, const PrinterSlot& p, time_t now, bool networkOnline, uint3
                                   accent(s), FONT_P4_CN_SMALL);
     titleWidth = std::max(0, RIGHT - used - 20 - CONTENT);
   }
-  cv.text(taskName[0]?taskName:s.subtaskName[0] ? jobDisplayName(s) : "等待新的打印任务",
+  cv.text(dashboardJobName(p,taskName),
           CONTENT,96,titleWidth,FG,FONT_CJK,1,BG,true);
 #if HAS_HMS_UI
   // No inline alert text on the print page: the header's info-icon dot is the
@@ -348,20 +380,20 @@ void job(Canvas& cv, const PrinterSlot& p, time_t now, bool networkOnline, uint3
   if (known(s, P4_PROGRESS)) snprintf(b, sizeof(b), "%u", std::min<unsigned>(100, s.progress)); else snprintf(b, sizeof(b), "—");
   int width = cv.text(b,CONTENT-3,176,226,FG,FONT_P4_PROGRESS,.95f,BG,true);
   if (known(s, P4_PROGRESS)) cv.text("%",CONTENT+width,202,45,accent(s),FONT_BODY_2X,1.15f,BG,true);
-  cv.text("打印进度",CONTENT,238,190,MUTED,FONT_P4_CN_SMALL,1,BG,true);
-  cv.text("预计剩余",608,142,220,MUTED,FONT_P4_CN_SMALL,1,BG,true);
+  cv.text(progressLabel(),CONTENT,238,190,MUTED,FONT_P4_CN_SMALL,dispSettings.smallLabels ? .8f : 1,BG,true);
+  cv.text(tr(msg::RemainingTime),608,142,220,MUTED,FONT_P4_CN_SMALL,1,BG,true);
   if (known(s, P4_REMAINING) && s.printing) duration(b, sizeof(b), s.remainingMinutes); else snprintf(b, sizeof(b), "—");
   cv.text(b,605,188,240,FG,FONT_P4_DURATION,1,BG,true);
   if (networkOnline && s.connected && !s.awaitingPrintStatus && s.gcodeStateId == GCODE_RUNNING &&
       known(s, P4_REMAINING) && now > 1700000000) {
     time_t finish = now + s.remainingMinutes * 60;
-    struct tm local; localtime_r(&finish, &local); char hhmm[8]; strftime(hhmm, sizeof(hhmm), "%H:%M", &local);
-    snprintf(b, sizeof(b), "%s 完成", hhmm); cv.text(b,608,234,230,MUTED,FONT_P4_CN_SMALL,1,BG,true);
+    char hhmm[16]; dashboardTime(hhmm, sizeof(hhmm), finish);
+    snprintf(b, sizeof(b), tr(msg::FinishAt), hhmm); cv.text(b,608,234,230,MUTED,FONT_P4_CN_SMALL,1,BG,true);
   }
-  cv.text("当前层数",850,142,150,MUTED,FONT_P4_CN_SMALL,1,BG,true);
+  cv.text(gaugeLabelOr(gaugeLabels.layer,tr(msg::CurrentLayer)),850,142,150,MUTED,FONT_P4_CN_SMALL,dispSettings.smallLabels ? .8f : 1,BG,true);
   if (s.totalLayers) snprintf(b, sizeof(b), "%u", s.layerNum); else snprintf(b, sizeof(b), "—");
   cv.text(b,848,188,154,FG,FONT_P4_VALUE,1,BG,true);
-  if (s.totalLayers) { snprintf(b, sizeof(b), "/ %u 层", s.totalLayers); cv.text(b,850,234,152,MUTED,FONT_P4_CN_SMALL,1,BG,true); }
+  if (s.totalLayers) { snprintf(b, sizeof(b), tr(msg::LayerTotal), s.totalLayers); cv.text(b,850,234,152,MUTED,FONT_P4_CN_SMALL,1,BG,true); }
   drawP4Progress(cv.g,CONTENT,PROGRESS_Y,RIGHT-CONTENT,
                  known(s,P4_PROGRESS)?s.progress:0,progressPhase,accent(s));
   const Model& model = modelFor(p.config);
@@ -369,11 +401,11 @@ void job(Canvas& cv, const PrinterSlot& p, time_t now, bool networkOnline, uint3
   const int count = (s.dualNozzle ? 3 : 2) + (chamber ? 1 : 0), step = (RIGHT-CONTENT)/count;
   if (s.dualNozzle) {
     const unsigned active = s.activeNozzle > 1 ? 0 : s.activeNozzle;
-    temperature(cv, active == 1 ? "左喷嘴" : "右喷嘴", s.nozzleTempN[active], s.nozzleTargetN[active], known(s,active ? P4_NOZZLE_L : P4_NOZZLE_R), known(s,active ? P4_NOZZLE_L : P4_NOZZLE_R), CONTENT, step-8, true);
-    temperature(cv, active == 1 ? "右喷嘴" : "左喷嘴", s.nozzleTempN[1-active], s.nozzleTargetN[1-active], known(s,active ? P4_NOZZLE_R : P4_NOZZLE_L), known(s,active ? P4_NOZZLE_R : P4_NOZZLE_L), CONTENT+step, step-8, false);
-  } else temperature(cv, "喷嘴", s.nozzleTemp, s.nozzleTarget, known(s,P4_NOZZLE), known(s,P4_NOZZLE_TARGET), CONTENT, step-8, true);
-  temperature(cv, "热床", s.bedTemp, s.bedTarget, known(s,P4_BED), known(s,P4_BED_TARGET), CONTENT+step*(s.dualNozzle ? 2 : 1), step-8, false);
-  if (chamber) temperature(cv, "腔体", s.chamberTemp, 0, known(s,P4_CHAMBER), false, CONTENT+step*(count-1), step-8, false);
+    temperature(cv, dashboardNozzle(active == 1 ? 'L' : 'R'), s.nozzleTempN[active], s.nozzleTargetN[active], known(s,active ? P4_NOZZLE_L : P4_NOZZLE_R), known(s,active ? P4_NOZZLE_L : P4_NOZZLE_R), CONTENT, step-8, true);
+    temperature(cv, dashboardNozzle(active == 1 ? 'R' : 'L'), s.nozzleTempN[1-active], s.nozzleTargetN[1-active], known(s,active ? P4_NOZZLE_R : P4_NOZZLE_L), known(s,active ? P4_NOZZLE_R : P4_NOZZLE_L), CONTENT+step, step-8, false);
+  } else temperature(cv, dashboardNozzle(), s.nozzleTemp, s.nozzleTarget, known(s,P4_NOZZLE), known(s,P4_NOZZLE_TARGET), CONTENT, step-8, true);
+  temperature(cv, gaugeLabelOr(gaugeLabels.bed,tr(msg::Bed)), s.bedTemp, s.bedTarget, known(s,P4_BED), known(s,P4_BED_TARGET), CONTENT+step*(s.dualNozzle ? 2 : 1), step-8, false);
+  if (chamber) temperature(cv, gaugeLabelOr(gaugeLabels.chamberTemp,tr(msg::Chamber)), s.chamberTemp, 0, known(s,P4_CHAMBER), false, CONTENT+step*(count-1), step-8, false);
 }
 
 // Unit pages retain physical ids; the fifth/sixth AMS never aliases a stored
@@ -400,7 +432,7 @@ void spool(Canvas& cv, const AmsTray* t, bool active, const char* label, int x, 
   cv.g.fillRect(x+5,y+14,3,44,DIM); cv.g.fillRect(x+33,y+14,3,44,DIM);
   if (active) { cv.g.drawRoundRect(x-1,y-1,43,71,7,GREEN); cv.g.drawRoundRect(x-2,y-2,45,73,8,GREEN); }
   cv.text(label,x+52,y+1,48,active?GREEN:MUTED,FONT_SMALL_2X,.95f);
-  cv.text(loaded && t->type[0] ? t->type : t ? "空料槽" : "未上报",x+96,y+1,width-188,FG,FONT_SMALL_2X,.85f);
+  cv.text(loaded && t->type[0] ? t->type : t ? tr(msg::EmptySlot) : tr(msg::NotReported),x+96,y+1,width-188,FG,FONT_SMALL_2X,.85f);
   char amount[16] = "—";
   if (loaded && t->remain >= 0) {
     const int grams = dispSettings.amsGrams ? filamentGramsLeft(t->remain, t->weightG) : -1;
@@ -408,34 +440,35 @@ void spool(Canvas& cv, const AmsTray* t, bool active, const char* label, int x, 
     else snprintf(amount, sizeof(amount), "%d%%", t->remain);
   }
   cv.text(amount,x+width-78,y+1,78,active?GREEN:FG,FONT_BODY_2X,.95f);
-  cv.text(active?"正在使用":loaded?"已装载":t?"未装载":"数据不可用",x+52,y+40,width-136,active?GREEN:MUTED,FONT_SMALL_2X,.8f);
-  cv.text("余量",x+width-70,y+41,68,MUTED,FONT_SMALL_2X,.75f);
+  cv.text(active?tr(msg::InUse):loaded?tr(msg::Loaded):t?tr(msg::Unloaded):tr(msg::NoTrayData),x+52,y+40,width-136,active?GREEN:MUTED,FONT_SMALL_2X,.8f);
+  cv.text(tr(msg::FilamentLeft),x+width-70,y+41,68,MUTED,FONT_SMALL_2X,.75f);
 }
 void ams(Canvas& cv, const BambuState& s, uint8_t page, int x, int top, int width, bool detail) {
   const auto& a=s.ams; const uint8_t pages=p4AmsPageCount(a);
   if (!pages) {
-    cv.text("连接 AMS 或外挂后显示耗材",x+width/2,top+(detail?155:94),width,
+    cv.text(tr(msg::ConnectSpool),x+width/2,top+(detail?155:94),width,
             MUTED,FONT_P4_CN_SMALL,1,BG,true,true);
     return;
   }
   page=page%pages;
   uint8_t index=0; const auto* u=pageUnit(a,page,index);
-  char title[48], env[96]="", counter[24];
+  char title[GAUGE_LABEL_LEN + 20], env[96]="", counter[24];
   if (u) {
-    if (u->id >= 128) snprintf(title,sizeof(title),"AMS HT %u",u->id-127);
+    const char* base = gaugeLabelOr(gaugeLabels.amsBase, "AMS");
+    if (u->id >= 128) snprintf(title,sizeof(title),"%s HT %u",base,u->id-127);
     else if (amsUnitIsSplit(a, index)) {
       const unsigned first = u->trayBase + 1;
       const unsigned last = u->trayBase + (u->trayCount ? u->trayCount : AMS_TRAYS_PER_UNIT);
-      if (last == first) snprintf(title, sizeof(title), "AMS %u · %u", u->id, first);
-      else snprintf(title, sizeof(title), "AMS %u · %u-%u", u->id, first, last);
-    } else if (u->id < 26) snprintf(title,sizeof(title),"AMS %c",'A'+u->id);
-    else snprintf(title,sizeof(title),"AMS %u",u->id);
+      if (last == first) snprintf(title, sizeof(title), "%s %u · %u", base, u->id, first);
+      else snprintf(title, sizeof(title), "%s %u · %u-%u", base, u->id, first, last);
+    } else if (u->id < 26) snprintf(title,sizeof(title),"%s %c",base,'A'+u->id);
+    else snprintf(title,sizeof(title),"%s %u",base,u->id);
     char rh[20]; formatAmsHumidity(rh,sizeof(rh),*u);
     if (u->tempKnown || u->temp != 0) snprintf(env,sizeof(env),"%s RH · %.0f°",rh,u->temp);
     else snprintf(env,sizeof(env),"%s RH",rh);
     const auto model = amsModelForUnitId(a, u->id);
-    if (u->dryRemainMin && (model == AMS_MODEL_NONE || amsModelCanDry(model))) { size_t len=strlen(env); snprintf(env+len,sizeof(env)-len," · 烘干 %u分",u->dryRemainMin); }
-  } else snprintf(title,sizeof(title),"外挂料架");
+    if (u->dryRemainMin && (model == AMS_MODEL_NONE || amsModelCanDry(model))) { size_t len=strlen(env); snprintf(env+len,sizeof(env)-len,tr(msg::Drying),u->dryRemainMin); }
+  } else strlcpy(title, tr(msg::ExternalSpool), sizeof(title));
   // Inter's home title starts 6px below its drawing origin. Lifting the
   // title slightly balances its visible gaps to the temperature and trays.
   const int titleY = detail ? top : top - 3;
@@ -465,7 +498,7 @@ void ams(Canvas& cv, const BambuState& s, uint8_t page, int x, int top, int widt
     const int rowY = spoolTop + (j/2) * rowHeight - (!detail && j >= 2 ? 5 : 0);
     spool(cv,t,active,label,x+(j%2)*colWidth,rowY,colWidth-14);
   }
-  if (detail) cv.text("左右滑动切换 AMS · 未上报的余量保持未知",x,top+310,width,MUTED,FONT_SMALL_2X,.9f);
+  if (detail) cv.text(tr(msg::FilamentHint),x,top+310,width,MUTED,FONT_SMALL_2X,.9f);
 }
 void row(Canvas& cv,const char* label,const char* value,int y,uint16_t color=FG) {
   cv.text(label,48,y,220,MUTED); cv.text(value,286,y,678,color,FONT_BODY_2X,.9f);
@@ -488,11 +521,11 @@ bool alertEntryVisible(const BambuState& s, uint8_t hmsIndex) {
 void details(Canvas& cv,const PrinterSlot& p,const P4DashboardView& v,time_t now,const char* deviceIp,bool networkOnline) {
   const auto& s=p.state;
   if (v.page==4) {
-    cv.text("看板设置",40,100,900,FG,FONT_BODY_2X);
-    row(cv,"显示亮度 / 网络","使用浏览器打开看板配置页面",175);
+    cv.text(tr(msg::Settings),40,100,900,FG,FONT_BODY_2X);
+    row(cv,tr(msg::DisplayNetwork),tr(msg::OpenSettings),175);
     char url[80]; snprintf(url,sizeof(url),"http://%s",deviceIp && deviceIp[0]?deviceIp:"bambuhelper.local");
     cv.text(url,48,235,920,GREEN,FONT_LARGE_2X);
-    cv.text("扫描二维码打开配置",48,305,610,MUTED);
+    cv.text(tr(msg::ScanQr),48,305,610,MUTED);
     // LGFX 1.2.24's C getModule returns an unnormalised byte mask through a
     // C++ bool ABI. Read the documented bit grid directly (also correct on PC).
     QRCode qr; uint8_t modules[137]; // version 4: ceil(33*33/8)
@@ -503,43 +536,43 @@ void details(Canvas& cv,const PrinterSlot& p,const P4DashboardView& v,time_t now
         if (modules[bit/8] & (1u<<(7-bit%8))) cv.g.fillRect(768+x*5,205+y*5,5,5,0x0000);
       }
     }
-    row(cv,"触摸操作","顶部 info 查看详情 · 点击图片切换实景与机型",397);
-    row(cv,"多台打印机","首页顶部名称区域：切换打印机",453);
-    cv.text("顶部返回键关闭 · Gauges 样式保留原有整屏手势",48,539,920,MUTED,FONT_SMALL_2X,.9f);
+    row(cv,tr(msg::TouchControls),tr(msg::TouchHint),397);
+    row(cv,tr(msg::Printers),tr(msg::SwitchPrinter),453);
+    cv.text(tr(msg::SettingsHint),48,539,920,MUTED,FONT_SMALL_2X,.9f);
     return;
   }
-  const char* tabs[]={"任务","耗材","设备","提醒"};
+  const char* tabs[]={tr(msg::Job),tr(msg::Filament),tr(msg::Device),tr(msg::Alerts)};
   for(int i=0;i<4;++i) {
     int x=40+i*240;
     cv.g.fillRoundRect(x,TAB_Y,224,TAB_H,12,v.page==i?rgb(0x203b33):SURFACE);
     // Middle datum on the pill's centreline — a top-left datum made the
     // label sit visibly low in the 50px button.
-    cv.text(tabs[i],x+82,TAB_Y+TAB_H/2,130,v.page==i?GREEN:MUTED,FONT_SMALL_2X,1,v.page==i?rgb(0x203b33):SURFACE,true);
+    cv.text(tabs[i],x+112,TAB_Y+TAB_H/2,216,v.page==i?GREEN:MUTED,FONT_SMALL_2X,1,v.page==i?rgb(0x203b33):SURFACE,true,true);
   }
   char b[180];
   if(v.page==0) {
-    char title[128]={};
-#if defined(P4_CLOUD_CAMERA_EXPERIMENTAL)
-    p4CameraJobName(p,title,sizeof(title));
-#endif
-    cv.text(title[0]?title:s.subtaskName[0]?jobDisplayName(s):"等待新的打印任务",48,161,920,FG,FONT_BODY_2X);
-    row(cv,"当前状态",stateName(s,networkOnline),225,accent(s));
-    snprintf(b,sizeof(b),"%u / %u",s.layerNum,s.totalLayers); row(cv,"打印层数",s.totalLayers?b:"—",284);
+    char title[128];
+    cv.text(dashboardJobName(p,title),48,161,920,FG,FONT_BODY_2X);
+    row(cv,tr(msg::CurrentState),stateName(s,networkOnline),225,accent(s));
+    snprintf(b,sizeof(b),"%u / %u",s.layerNum,s.totalLayers); row(cv,gaugeLabelOr(gaugeLabels.layer,tr(msg::Layers)),s.totalLayers?b:"—",284);
     if(known(s,P4_REMAINING)&&s.printing) duration(b,sizeof(b),s.remainingMinutes); else snprintf(b,sizeof(b),"—");
-    row(cv,"预计剩余",b,343);
-    const char* stage=networkOnline && s.connected && !s.awaitingPrintStatus ? runningStageLabel(s) : nullptr;
-    row(cv,"当前阶段",stage?stage:stateName(s,networkOnline),402);
-    snprintf(b,sizeof(b),"%u",s.plateIdx); row(cv,"打印盘",s.plateIdx?b:"—",461);
+    row(cv,tr(msg::RemainingTime),b,343);
+    const char* stage=networkOnline && s.connected && !s.awaitingPrintStatus ? dashboardStage(s) : nullptr;
+    row(cv,tr(msg::Stage),stage?stage:stateName(s,networkOnline),402);
+    snprintf(b,sizeof(b),"%u",s.plateIdx); row(cv,tr(msg::Plate),s.plateIdx?b:"—",461);
   } else if(v.page==1) {
     ams(cv,s,v.amsPage,48,169,928,true);
   } else if(v.page==2) {
-    row(cv,"打印机型号",modelFor(p.config).name,170);
+    row(cv,tr(msg::PrinterModel),modelFor(p.config).name,170);
     const char* ip=s.localIp[0]?s.localIp:p.config.ip;
-    row(cv,"打印机地址",ip[0]?ip:"未上报",228);
-    row(cv,"连接方式",isCloudMode(p.config.mode)?"Bambu 云端":"局域网直连",286);
-    row(cv,"无线信号",wifiQuality(s.wifiSignal),344);
-    row(cv,"机门状态",!s.doorSensorPresent?"未上报":s.doorOpen?"已打开":"已关闭",402);
-    row(cv,"看板固件",FW_VERSION,460);
+    row(cv,tr(msg::PrinterAddress),ip[0]?ip:tr(msg::NotReported),228);
+    row(cv,tr(msg::Connection),isCloudMode(p.config.mode)?tr(msg::Cloud):tr(msg::Lan),286);
+    row(cv,tr(msg::WifiSignal),wifiQuality(s.wifiSignal),344);
+    // The upstream status bar seeds the literal "Door" and allows an icon-only
+    // label. The detail row needs a heading even with that icon-only setting.
+    const char* doorLabel = gaugeLabels.door[0] && strcmp(gaugeLabels.door, "Door") != 0 ? gaugeLabels.door : tr(msg::Door);
+    row(cv,doorLabel,!s.doorSensorPresent?tr(msg::NotReported):s.doorOpen?tr(msg::DoorOpen):tr(msg::DoorClosed),402);
+    row(cv,tr(msg::Firmware),FW_VERSION,460);
   } else {
 #if HAS_HMS_UI
     // Visible set only: a stopped-print error first (a cancel is the user's
@@ -551,8 +584,8 @@ void details(Canvas& cv,const PrinterSlot& p,const P4DashboardView& v,time_t now
     for (uint8_t i = 0; i < s.hmsCount; ++i)
       if (alertEntryVisible(s, i)) visible[count++] = (int8_t)i;
     if(!count) {
-      cv.text("当前没有打印机提醒",48,196,920,GREEN,FONT_BODY_2X);
-      cv.text(s.connected?"后续上报的故障与提醒会显示在这里":"连接已断开，提醒状态可能不是最新",48,258,920,MUTED);
+      cv.text(tr(msg::NoAlerts),48,196,920,GREEN,FONT_BODY_2X);
+      cv.text(s.connected?tr(msg::FutureAlerts):tr(msg::OfflineAlerts),48,258,920,MUTED);
     } else {
       const unsigned offset=std::min<unsigned>(v.alertOffset,count-1);
       for(unsigned i=offset;i<std::min<unsigned>(count,offset+2);++i) {
@@ -560,7 +593,7 @@ void details(Canvas& cv,const PrinterSlot& p,const P4DashboardView& v,time_t now
         if(visible[i]<0) { printErrorFormatCode(s.printError,b,sizeof(b)); description=printErrorLookupText(p.config.serial,s.printError); }
         else { const auto& e=s.hms[visible[i]]; hmsFormatCode(e.attr,e.code,b,sizeof(b)); description=hmsLookupText(p.config.serial,e.attr,e.code); }
         cv.text(b,48,y,920,ORANGE,FONT_BODY_2X);
-        if(!description) description="查看网页中的完整提醒说明";
+        if(!description) description=tr(msg::AlertDetails);
         // Wrap without breaking UTF-8; English catalogue text uses measured words.
         char wrapped[512]; snprintf(wrapped,sizeof(wrapped),"%s",description);
         char* cursor=wrapped;
@@ -573,12 +606,12 @@ void details(Canvas& cv,const PrinterSlot& p,const P4DashboardView& v,time_t now
           char saved=*end; *end=0; cv.text(cursor,48,y+45+line*29,920,MUTED,FONT_SMALL_2X,.9f); *end=saved; cursor=end; while(*cursor==' ')++cursor;
         }
       }
-      snprintf(b,sizeof(b),"%u–%u / %u · 上下滑动查看更多",offset+1,std::min<unsigned>(count,offset+2),count);
+      snprintf(b,sizeof(b),tr(msg::AlertRange),offset+1,std::min<unsigned>(count,offset+2),count);
       cv.text(b,48,539,920,MUTED,FONT_SMALL_2X,.9f);
     }
 #endif
   }
-  if(v.page!=1 && v.page!=3) cv.text("左右滑动切页 · 点顶部箭头返回看板",48,553,920,MUTED,FONT_SMALL_2X,.85f);
+  if(v.page!=1 && v.page!=3) cv.text(tr(msg::NavigationHint),48,553,920,MUTED,FONT_SMALL_2X,.85f);
   (void)now;
 }
 }
@@ -694,20 +727,21 @@ void drawP4ClockPrintStatus(lgfx::LovyanGFX& g,const PrinterSlot& printer,time_t
   if(!next.active) return;
   g.fillRoundRect(cardX,cardY,cardW,cardH,18,SURFACE);
   Canvas cv(g);
-  char progress[40]={};
-  if(next.progressKnown) snprintf(progress,sizeof(progress),"打印进度 %u%%",next.progress);
-  else snprintf(progress,sizeof(progress),"打印进度 --");
+  char progress[GAUGE_LABEL_LEN + 8];
+  if(next.progressKnown) snprintf(progress,sizeof(progress),"%s %u%%",progressLabel(),next.progress);
+  else snprintf(progress,sizeof(progress),"%s --",progressLabel());
   char finish[64]={};
   if(next.finishMinute) {
-    struct tm local{};
     const time_t stamp=time_t(next.finishMinute)*60;
-    if(localtime_r(&stamp,&local)) strftime(finish,sizeof(finish),"预计 %H:%M 完成",&local);
+    char clock[16];
+    dashboardTime(clock, sizeof(clock), stamp);
+    snprintf(finish, sizeof(finish), tr(msg::ClockFinish), clock);
   } else if(next.remainingKnown) {
     char durationText[32]={};
     duration(durationText,sizeof(durationText),next.remaining);
-    snprintf(finish,sizeof(finish),"预计剩余 %s",durationText);
+    snprintf(finish,sizeof(finish),tr(msg::ClockRemaining),durationText);
   } else {
-    snprintf(finish,sizeof(finish),"预计完成 --:--");
+    snprintf(finish,sizeof(finish),tr(msg::ClockFinish),"--:--");
   }
   cv.text(progress,180,437,300,FG,FONT_P4_CN_SMALL,1,SURFACE,true);
   cv.text(finish,500,437,344,FG,FONT_P4_CN_SMALL,1,SURFACE,true);

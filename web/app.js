@@ -1261,6 +1261,8 @@ function applyDisplay(){
   p.append('nbright', document.getElementById('nbright').value);
   p.append('ssbright', document.getElementById('ssbright').value);
   p.append('rotation', document.getElementById('rotation').value);
+  var dashboardLanguage = document.getElementById('dashboardLanguage');
+  if (dashboardLanguage) p.append('dashboardLanguage', dashboardLanguage.value);
   var ap = document.getElementById('afterprint').value;
   if (document.getElementById('keepon').checked) p.append('keepon', '1');
   p.append('fmins', ap === 'custom' ? document.getElementById('fmins').value : ap);

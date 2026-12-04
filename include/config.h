@@ -4,7 +4,7 @@
 // =============================================================================
 //  Firmware version
 // =============================================================================
-#define FW_VERSION          "v4.1.0"
+#define FW_VERSION          "v4.2.0"
 
 // Sent on every Bambu cloud HTTPS call. Our own name: a borrowed slicer agent
 // string gets refused once Bambu retires that slicer version (#206).

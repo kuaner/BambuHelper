@@ -227,6 +227,11 @@ static void readGaugeLabelFromForm(const char* arg, char* dst, size_t len) {
 //  Read display settings from form args
 // ---------------------------------------------------------------------------
 static void readDisplayFromForm() {
+#if defined(BOARD_IS_WS_P4_7B)
+  if (server.hasArg("dashboardLanguage")) {
+    dispSettings.dashboardLanguage = p4LanguageFromTag(server.arg("dashboardLanguage").c_str(), dispSettings.dashboardLanguage);
+  }
+#endif
   if (server.hasArg("bright")) p4PanelBrightness = server.arg("bright").toInt();
   // Night mode
   dpSettings.nightModeEnabled = server.hasArg("nighten");
@@ -2325,6 +2330,9 @@ static void handleSettingsExport() {
   rgb565ToHtml(dispSettings.doorOpenColor, buf);   disp["doorOpenColor"] = String(buf);
   disp["roundSkin"] = dispSettings.roundSkin;
   disp["cardStyle"] = dispSettings.cardStyle;
+#if defined(BOARD_IS_WS_P4_7B)
+  disp["dashboardLanguage"] = p4LanguageTag(dispSettings.dashboardLanguage);
+#endif
   disp["cardLeft"] = dispSettings.cardLeft;
   disp["cardBottom"] = dispSettings.cardBottom;
   disp["cardReady"] = dispSettings.cardReady;
@@ -2717,6 +2725,9 @@ static void handleSettingsImportFinish() {
     if (disp["doorOpenColor"].is<const char*>())   dispSettings.doorOpenColor = htmlToRgb565(disp["doorOpenColor"]);
     if (disp["roundSkin"].is<int>()) { int rs = disp["roundSkin"].as<int>(); dispSettings.roundSkin = (rs >= 0 && rs <= 2) ? (uint8_t)rs : 0; }
     if (disp["cardStyle"].is<int>())  { int v = disp["cardStyle"].as<int>();  dispSettings.cardStyle  = (v == 1) ? 1 : 0; }
+#if defined(BOARD_IS_WS_P4_7B)
+    dispSettings.dashboardLanguage = p4LanguageFromTag(disp["dashboardLanguage"].as<const char*>(), dispSettings.dashboardLanguage);
+#endif
     if (disp["cardLeft"].is<int>())   { int v = disp["cardLeft"].as<int>();   dispSettings.cardLeft   = (v >= 0 && v <= 2) ? (uint8_t)v : 0; }
     if (disp["cardBottom"].is<int>()) { int v = disp["cardBottom"].as<int>(); dispSettings.cardBottom = (v == 1) ? 1 : 0; }
     if (disp["cardReady"].is<int>())  { int v = disp["cardReady"].as<int>();  dispSettings.cardReady  = (v >= 0 && v <= 2) ? (uint8_t)v : 0; }

@@ -3,6 +3,9 @@
 #include "config.h"
 #include <cstddef>
 #include <cstdint>
+#if defined(BOARD_IS_WS_P4_7B)
+#include "p4_language.h"
+#endif
 
 // Plain persisted values shared by the renderer, storage and web workers.
 // This header deliberately has no Arduino, NVS, alias or worker dependencies.
@@ -33,6 +36,9 @@ struct DisplaySettings {
   uint8_t  backlightPin;
   uint8_t  roundSkin;
   uint8_t  cardStyle;
+#if defined(BOARD_IS_WS_P4_7B)
+  P4Language dashboardLanguage;
+#endif
   uint8_t  cardLeft;
   uint8_t  cardBottom;
   uint8_t  cardReady;

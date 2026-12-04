@@ -74,13 +74,16 @@ FONTS_DIR = Path(__file__).parent.parent / "fonts"
 OUT_DIR = Path(__file__).parent.parent / "include" / "fonts"
 
 
-def generate_vlw(ttf_path: str, pixel_size: int, charset=None, weight=None) -> bytes:
+def generate_vlw(ttf_path: str, pixel_size: int, charset=None, weight=None, fallback_path=None) -> bytes:
     """Generate VLW binary data for the given font and size."""
     face = freetype.Face(str(ttf_path))
     if weight is not None:
         axes = face.get_variation_info().axes
         face.set_var_design_coords([weight if axis.tag == 'wght' else axis.default for axis in axes])
     face.set_pixel_sizes(0, pixel_size)
+    fallback = freetype.Face(str(fallback_path)) if fallback_path else None
+    if fallback:
+        fallback.set_pixel_sizes(0, pixel_size)
 
     glyphs = []
     for codepoint in sorted(charset or CHARSET):
@@ -88,11 +91,12 @@ def generate_vlw(ttf_path: str, pixel_size: int, charset=None, weight=None) -> b
         # Inter). Emitting a .notdef box would waste flash and confuse the
         # reader; the header glyph_count below is len(glyphs), so skipping
         # keeps the count honest.
-        if face.get_char_index(codepoint) == 0:
+        source = face if face.get_char_index(codepoint) else fallback
+        if source is None or not source.get_char_index(codepoint):
             print(f"  (skip U+{codepoint:04X}: no glyph in TTF)")
             continue
-        face.load_char(chr(codepoint), freetype.FT_LOAD_RENDER)
-        g = face.glyph
+        source.load_char(chr(codepoint), freetype.FT_LOAD_RENDER)
+        g = source.glyph
         bmp = g.bitmap
 
         width = bmp.width

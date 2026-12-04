@@ -157,6 +157,10 @@ static bool resolvePlaceholder(const char* name, String& out) {
     return true;
   }
   if (strcmp(name, "BRIGHT") == 0)          { out = String(p4PanelBrightness); return true; }
+#if defined(BOARD_IS_WS_P4_7B)
+  if (strcmp(name, "P4_LANG_EN") == 0) { out = dispSettings.dashboardLanguage == P4Language::English ? "selected" : ""; return true; }
+  if (strcmp(name, "P4_LANG_ZH") == 0) { out = dispSettings.dashboardLanguage == P4Language::SimplifiedChinese ? "selected" : ""; return true; }
+#endif
   if (strcmp(name, "NIGHTEN") == 0)         { out = dpSettings.nightModeEnabled ? "checked" : ""; return true; }
   if (strcmp(name, "NIGHTDISP") == 0)       { out = dpSettings.nightModeEnabled ? "block" : "none"; return true; }
   if (strcmp(name, "NBRIGHT") == 0)         { out = String(dpSettings.nightBrightness); return true; }

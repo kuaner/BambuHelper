@@ -10,6 +10,9 @@
 #include "display_ui.h"      // tft, markFrameDirty, stateBadgeText/Color, formatFinishClock
 #include "settings.h"        // dispSettings, netSettings, dpSettings
 #include "fonts.h"           // loadFontInto, FontID
+#if defined(BOARD_IS_WS_P4_7B)
+#include "p4_dashboard_text.h"
+#endif
 #include "icons.h"           // drawIcon16, icon_lightning
 #include "display_gauges.h"  // tempOverWarn
 #include "bambu_mqtt.h"      // getActiveConnCount, isPrinterConfigured
@@ -70,7 +73,11 @@ struct CardFrame {
   char     watts[10];
   uint8_t  doorShow, doorOpen;
   uint16_t doorClr;
+#if defined(BOARD_IS_WS_P4_7B)
+  char     pill[32];  // Room for the UTF-8 status on the P4 AMS overview.
+#else
   char     pill[12];
+#endif
   uint16_t pillColor;
   // hero
   char     job[64];
@@ -227,7 +234,10 @@ struct Cv {
     if (!noTier) id = tier(id);
     if (id == font) return;
     if (id == FONT_CJK) {
-#if defined(DISPLAY_1024x600)
+#if defined(BOARD_IS_WS_P4_7B)
+      const auto* face = cachedFont(FONT_CJK);
+      g->setFont(face ? face : &lgfx::fonts::efontCN_24);
+#elif defined(DISPLAY_1024x600)
       g->setFont(&lgfx::fonts::efontCN_24);
 #endif
     } else if (const lgfx::IFont* cf = cachedFont(id)) g->setFont(cf);
@@ -238,6 +248,10 @@ struct Cv {
     font = id;
   }
   int16_t width(const char* s) { return (int16_t)g->textWidth(s); }
+  int16_t textWidth(const char* s, FontID face) {
+    useFont(needsCjkFont(s) ? FONT_CJK : face);
+    return width(s);
+  }
   void text(const char* s, int16_t x, int16_t y, FontID f, uint16_t c,
             lgfx::textdatum_t d) {
     if (needsCjkFont(s)) f = FONT_CJK;
@@ -284,6 +298,15 @@ static void fitText(Cv& cv, char* dst, size_t n, const char* src, int16_t maxW) 
 // ---------------------------------------------------------------------------
 static const char* pillWord(const BambuState& s) {
   const char* raw = stateBadgeText(s);
+#if defined(BOARD_IS_WS_P4_7B)
+  const auto language = dispSettings.dashboardLanguage;
+  if (language == P4Language::SimplifiedChinese) {
+    if (strcmp(raw, ERROR_BADGE_TEXT) == 0) return p4text::Error.in(language);
+    if (strcmp(raw, CANCELED_STATE_TEXT) == 0) return p4text::Canceled.in(language);
+    const char* fallback = s.gcodeStateId == GCODE_OTHER && raw[0] ? raw : "--";
+    return p4text::printState(s, language, fallback);
+  }
+#endif
   if (raw != s.gcodeState) return raw;          // ERR / CANCELED overrides
   switch (s.gcodeStateId) {
     case GCODE_RUNNING: return "PRINTING";
@@ -575,7 +598,11 @@ static void snapCommon(CardFrame& f, CardKind kind, PrinterSlot& p) {
   f.finish = dispSettings.finishColor;
   f.nozAccent = dispSettings.nozzle.arc;
 
-  copyRenderable(f.name, sizeof(f.name), p.config.name[0] ? p.config.name : "Printer");
+  const char* defaultName = "Printer";
+#if defined(BOARD_IS_WS_P4_7B)
+  defaultName = p4text::Printer.in(dispSettings.dashboardLanguage);
+#endif
+  copyRenderable(f.name, sizeof(f.name), p.config.name[0] ? p.config.name : defaultName);
   if (getActiveConnCount() > 1) {
     for (uint8_t i = 0; i < MAX_ACTIVE_PRINTERS; i++) {
       if (!isPrinterConfigured(i)) continue;
@@ -628,8 +655,7 @@ static void drawDeg(Cv& cv, int16_t x, int16_t capTop, uint16_t c, int16_t r1 = 
 static void drawHeader(Cv& cv, const CardFrame& f, const CardGeo& g) {
   const int16_t right = g.W - g.pad;
   // State pill
-  cv.useFont(FONT_CARD_LBL);
-  int16_t pw = cv.width(f.pill) + 2 * g.pillPadX;
+  int16_t pw = cv.textWidth(f.pill, FONT_CARD_LBL) + 2 * g.pillPadX;
   int16_t px = right - pw;
   cv.rrect(px, g.hdrCy - g.pillH / 2, pw, g.pillH, g.pillH / 2, f.pillColor);
   cv.text(f.pill, px + pw / 2, g.hdrCy + 1, FONT_CARD_LBL, f.bg, lgfx::textdatum_t::middle_center);
@@ -1927,10 +1953,9 @@ static void drawAmsCard(Cv& cv, const CardAmsBox& b, const CardFrame& f,
   // chip beside it - both on the header's single line. A long custom base is
   // fitted to the card: the body is shortened and the unit suffix (" A".." HT")
   // is kept, so a wide name can never run under the next card.
-  cv.useFont(FONT_SMALL);
   char name[GAUGE_LABEL_LEN + 8];
   strlcpy(name, b.label, sizeof(name));
-  int16_t nameW = cv.width(name);
+  int16_t nameW = cv.textWidth(name, FONT_SMALL);
   const int16_t nameCap = (int16_t)((int32_t)w * 45 / 100);
   if (nameW > nameCap) {
     char body[GAUGE_LABEL_LEN + 8];
@@ -1959,14 +1984,19 @@ static void drawAmsCard(Cv& cv, const CardAmsBox& b, const CardFrame& f,
   }
 
   // Readings: drying and the environment pair, both as the same chip.
-  char dryTxt[16] = "";
+  char dryShort[12] = "", dryTxt[24] = "";
   char envTxt[24] = "";
   char envHum[10] = "";
   uint16_t envInk = f.txt;
   if (!b.envHide) {
     if (b.dryMin > 0) {
-      if (b.dryMin >= 60) snprintf(dryTxt, sizeof(dryTxt), "DRY %uh%02u", b.dryMin / 60, b.dryMin % 60);
-      else                snprintf(dryTxt, sizeof(dryTxt), "DRY %um", b.dryMin);
+      if (b.dryMin >= 60) snprintf(dryShort, sizeof(dryShort), "%uh%02u", b.dryMin / 60, b.dryMin % 60);
+      else                snprintf(dryShort, sizeof(dryShort), "%um", b.dryMin);
+      const char* label = "DRY";
+#if defined(BOARD_IS_WS_P4_7B)
+      label = p4text::DryLabel.in(dispSettings.dashboardLanguage);
+#endif
+      snprintf(dryTxt, sizeof(dryTxt), "%s %s", label, dryShort);
     }
     char hum[10] = "";
     if (b.humPct >= 0) {
@@ -1992,14 +2022,12 @@ static void drawAmsCard(Cv& cv, const CardAmsBox& b, const CardFrame& f,
     cv.useFont(FONT_CARD_LBL);
     const int16_t room0 = (int16_t)(x + w - leftEnd - cv.S(4));
     auto chipW = [&](const char* t) {
-      return t[0] ? (int16_t)(cv.width(t) + 2 * chipPad) : (int16_t)0;
+      return t[0] ? (int16_t)(cv.textWidth(t, FONT_CARD_LBL) + 2 * chipPad) : (int16_t)0;
     };
     auto comboW = [&](const char* a, const char* b) {
       const int16_t wa = chipW(a), wb = chipW(b);
       return (int16_t)(wa + wb + ((wa && wb) ? chipGap : 0));
     };
-    char dryShort[10] = "";
-    if (dryTxt[0]) strlcpy(dryShort, dryTxt + 4, sizeof(dryShort));   // skip "DRY "
     if (comboW(dryTxt, envTxt) > room0) {
       if (envHum[0] && comboW(dryTxt, envHum) <= room0) {
         strlcpy(envTxt, envHum, sizeof(envTxt));
@@ -2021,7 +2049,7 @@ static void drawAmsCard(Cv& cv, const CardAmsBox& b, const CardFrame& f,
     chip[nc].txt = envTxt; chip[nc].ink = envInk;   nc++;
   }
   for (uint8_t k = 0; k < nc; k++)
-    chip[k].w = (int16_t)(cv.width(chip[k].txt) + 2 * chipPad);
+    chip[k].w = (int16_t)(cv.textWidth(chip[k].txt, FONT_CARD_LBL) + 2 * chipPad);
 
   const int16_t rightEdge = x + w;      // content box edge; the panel adds `pad`
   const int16_t avail     = rightEdge - leftEnd - cv.S(4);

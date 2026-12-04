@@ -1,7 +1,9 @@
 # BambuHelper for ESP32-P4
 
 面向 **Waveshare ESP32-P4-WIFI6-Touch-LCD-7B** 的 Bambu Lab 打印机触控看板。
-1024 × 600 中文界面、独立后台网络任务，以及无需电脑或 NAS 的云端打印实景。
+在 1024 × 600 屏幕上查看打印进度、AMS 耗材和定时更新的云端实景。看板支持简体中文和 English。
+
+[下载 v4.2.0 固件](https://github.com/kuaner/BambuHelper/releases/tag/v4.2.0) · [选择芯片版本与刷机方式](#构建与刷机)
 
 这个分支按 P4 的显示、内存和交互需求独立演进，不维护原项目的小屏设备与旧版布局。
 打印机状态来自 Bambu Lab MQTT；项目不提供切片、打印控制或摄像头直播功能。
@@ -9,6 +11,14 @@
 ![打印实景与 AMS 实时看板](docs/images/p4-live-dashboard.png)
 
 *Rev1.3 实板的原生 1024 × 600 截图：云端 X2D 实时打印数据、舱内实景和 AMS 状态。*
+
+## 看板语言 / Dashboard language
+
+在设备网页打开 **Print screen → P4 dashboard language / 看板语言**，选择 **简体中文** 或 **English**，点击 **Apply Display Settings**。新安装默认英文，从旧版保留显示配置升级时默认中文。配置备份会保存语言选择，导入没有语言字段的旧备份会保留当前选择。
+
+To switch languages, open **Print screen → P4 dashboard language** in the device web portal, choose **English** or **简体中文**, then click **Apply Display Settings**.
+
+Cards 首页、四个详情页、齿轮设置、独立 AMS 总览和待机时钟的打印信息都会切换语言。打印机名和任务名保留原文，仪表标签优先使用 **Colors** 里的自定义名称。预计完成时间和实景更新时间沿用 **Clock** 的 12/24 小时制。配置网页、传统 Gauges 界面和官方 HMS 故障说明使用上游英文。
 
 ## 看板与操作
 
@@ -37,8 +47,7 @@
 - 首页可见且联网时自动刷新，成功后 **5 分钟**一次；失败独立指数退避，保留最后一张有效图片。
 - 实景下方显示实际获取时间与下一次更新时间，不将旧图片伪装成刚刚获取。
 - 图片按原比例完整缩放，不裁切画面；按打印机序列号、任务和打印盘匹配，避免旧任务图片混入新任务。
-- 当前实现为 Rev1.3 / pre-v3 芯片的实景构建。固件保留 `P4_CLOUD_CAMERA_EXPERIMENTAL`
-  编译标识，仅在已验证的打印机、固件和区域范围内使用。
+- Rev1.3 / pre-v3 和 Rev3.1+ 各有独立的实景固件。此前已在 Rev1.3 看板和中国区 X2D 上实测取图，Rev3.1+ 已通过编译验证。
 - 云端实景需要额外的应用签名凭据。它不是仅粘贴 Bambu token 就能使用的公开接口；
   配置接口、字段和开发工具见 [云端实景配置](docs/P4-CAMERA-RESEARCH.md)。不要提交 token、
   私钥、连接票据、NVS 备份或真实腔体图片。
@@ -99,10 +108,12 @@ microSD、板载摄像头采集、RS485、CAN 和麦克风不属于当前看板�
 使用 Python 3.10–3.14 和 PlatformIO。P4 工具链固定为 pioarduino `55.03.311` /
 Arduino-ESP32 `3.3.11`，先确认芯片版本再选环境。
 
-| 芯片 / 功能 | PlatformIO 环境 | 当前源码的镜像文件名 |
+| 芯片 / 功能 | PlatformIO 环境 | v4.2.0 发布附件 |
 | --- | --- | --- |
-| Rev1.3 / pre-v3，云端实景 | `ws_p4_lcd_7b_rev1_camera` | `BambuHelper-ws_p4_lcd_7b_rev1_camera-v4.1.0-*.bin` |
-| Rev3.1+，云端实景 | `ws_p4_lcd_7b_camera` | `BambuHelper-ws_p4_lcd_7b_camera-v4.1.0-*.bin` |
+| Rev1.3 / pre-v3，云端实景 | `ws_p4_lcd_7b_rev1_camera` | [Full.bin](https://github.com/kuaner/BambuHelper/releases/download/v4.2.0/BambuHelper-ws_p4_lcd_7b_rev1_camera-v4.2.0-Full.bin) · [ota.bin](https://github.com/kuaner/BambuHelper/releases/download/v4.2.0/BambuHelper-ws_p4_lcd_7b_rev1_camera-v4.2.0-ota.bin) |
+| Rev3.1+，云端实景 | `ws_p4_lcd_7b_camera` | [Full.bin](https://github.com/kuaner/BambuHelper/releases/download/v4.2.0/BambuHelper-ws_p4_lcd_7b_camera-v4.2.0-Full.bin) · [ota.bin](https://github.com/kuaner/BambuHelper/releases/download/v4.2.0/BambuHelper-ws_p4_lcd_7b_camera-v4.2.0-ota.bin) |
+
+可用发布页的校验文件核对下载的镜像。[SHA256SUMS.txt](https://github.com/kuaner/BambuHelper/releases/download/v4.2.0/SHA256SUMS.txt)
 
 正式发布时，在 `main` 更新 `FW_VERSION` 后推送同名 `vX.Y.Z` tag。GitHub Actions 会自动编译两种芯片版本，生成 Full / OTA 与 SHA256 校验文件，并创建 GitHub Release；无需手动上传固件。
 
@@ -120,7 +131,8 @@ OTA 当前不是无人值守升级；已验证的保留 NVS 的 USB 更新是上
 且要求分区布局兼容。刷机不需要擦除整片 Flash。
 
 本版不包含上游 Web Flasher 或其他设备镜像。详细引脚、镜像地址、分区与硬件限制见
-[P4 安装和硬件说明](docs/ESP32-P4-7B.md)。
+[P4 硬件说明](docs/ESP32-P4-7B.md)。下载校验、首次配网和保留配置的升级步骤见
+[P4 安装与配网指南](docs/P4-INSTALL-AND-PROVISION.md)。
 
 ## 验证与诊断
 
@@ -136,7 +148,9 @@ HMS 提醒按当前打印机的机型筛选和查找说明。X2D 会滤掉换料
 设备网页提供只读诊断：`/status`、`/debug`、`/camera/status`，以及按需生成一帧的
 `/screen.bmp?scale=1`。桌面预览使用合成数据；`docs/images/` 中的看板图来自真实设备截图。
 
-Rev1.3 已实测 USB 刷入、Wi-Fi、中国区 MQTT、触控、AMS、云端实景、机型图回退和
+v4.2.0 的中英文切换、自定义标签和 12/24 小时制已通过桌面预览验证。实板切换语言和重启后恢复选择仍待实测。
+
+此前在 Rev1.3 已实测 USB 刷入、Wi-Fi、中国区 MQTT、触控、AMS、云端实景、机型图回退和
 5 分钟刷新计划。Rev3.1+ 只进行编译验证。双打印机、LAN 摄像头、通知音、真实断网恢复和
 长时间运行不因此自动视为全部通过。
 

@@ -383,80 +383,83 @@ inline bool isPrintingGcodeState(PrinterGcodeState state) {
 // stages flip gcode_state to PAUSE (shown by that badge), so their labels would
 // be unreachable here. IDs from BambuStudio / pybambu CURRENT_STAGE_IDS. Labels
 // kept <=18 chars so they fit the 240px ETA line at FONT_BODY without auto-fit.
+// Classic screens instantiate only the English labels in flash.
+template<bool Chinese = false>
 inline const char* stgCurLabel(int8_t stg) {
   switch (stg) {
-    case 1:  return "Bed Leveling";
-    case 2:  return "Preheating Bed";
-    case 3:  return "Sweeping XY";
-    case 4:  return "Changing Filament";
-    case 7:  return "Heating Nozzle";
-    case 8:  return "Calibrating Flow";
-    case 9:  return "Scanning Bed";
-    case 10: return "Inspecting Layer 1";
-    case 11: return "Detecting Plate";
+    case 1:  return Chinese ? "热床调平" : "Bed Leveling";
+    case 2:  return Chinese ? "预热热床" : "Preheating Bed";
+    case 3:  return Chinese ? "XY 轴扫频" : "Sweeping XY";
+    case 4:  return Chinese ? "更换耗材" : "Changing Filament";
+    case 7:  return Chinese ? "加热喷嘴" : "Heating Nozzle";
+    case 8:  return Chinese ? "流量校准" : "Calibrating Flow";
+    case 9:  return Chinese ? "扫描热床" : "Scanning Bed";
+    case 10: return Chinese ? "检查首层" : "Inspecting Layer 1";
+    case 11: return Chinese ? "检测打印板" : "Detecting Plate";
     case 12:
-    case 18: return "Calibrating Lidar";
-    case 13: return "Homing";
-    case 14: return "Cleaning Nozzle";
-    case 15: return "Checking Temp";
-    case 19: return "Calibrating Flow";
-    case 22: return "Unloading Filament";
-    case 24: return "Loading Filament";
+    case 18: return Chinese ? "激光雷达校准" : "Calibrating Lidar";
+    case 13: return Chinese ? "归零中" : "Homing";
+    case 14: return Chinese ? "清洁喷嘴" : "Cleaning Nozzle";
+    case 15: return Chinese ? "检查温度" : "Checking Temp";
+    case 19: return Chinese ? "流量校准" : "Calibrating Flow";
+    case 22: return Chinese ? "卸载耗材" : "Unloading Filament";
+    case 24: return Chinese ? "装载耗材" : "Loading Filament";
     case 25:
-    case 31: return "Motor Noise Cali";
-    case 29: return "Cooling Chamber";
-    case 36: return "Accuracy Check";
-    case 37: return "Accuracy Cali";
-    case 38: return "Accuracy Verify";
-    case 39: return "Nozzle Offset Cali";
-    case 40: return "Hot Bed Leveling";
-    case 41: return "Quick Release Chk";
-    case 42: return "Door/Cover Check";
-    case 43: return "Laser Cali";
-    case 44: return "Platform Check";
-    case 45: return "Cam Position Chk";
-    case 46: return "Camera Cali";
-    case 47: return "Bed Leveling 1";
-    case 48: return "Bed Leveling 2";
-    case 49: return "Heating Chamber";
-    case 50: return "Cooling Bed";
-    case 51: return "Cali Lines";
-    case 52: return "Checking Material";
-    case 53: return "Live Cam Cali";
-    case 54: return "Waiting for Bed";
-    case 55: return "Material Pos Chk";
-    case 56: return "Cutter Offset Cali";
-    case 57: return "Measuring Surface";
-    case 58: return "Thermal Precond";
-    case 59: return "Homing Blade";
-    case 60: return "Camera Offset Cali";
-    case 61: return "Blade Pos Cali";
-    case 62: return "Hotend Test";
-    case 63: return "Chamber Temp Wait";
-    case 64: return "Preparing Hotend";
-    case 65: return "Nozzle Clump Cali";
-    case 66: return "Purifying Air";
-    case 67: return "Rotary Measure";
-    case 68: return "Moving to Purge";
-    case 69: return "Cooling Nozzle";
-    case 70: return "Centering Head";
-    case 71: return "Arc Fitting";
-    case 72: return "Hotend Detect";
-    case 73: return "Plate Align Chk";
-    case 74: return "Foreign Object Chk";
-    case 75: return "Bed Underside Chk";
-    case 76: return "Pre-Extruding";
-    case 77: return "Preparing AMS";
-    case 82: return "Stabilizing Bed";   // H3C
+    case 31: return Chinese ? "电机降噪校准" : "Motor Noise Cali";
+    case 29: return Chinese ? "冷却腔体" : "Cooling Chamber";
+    case 36: return Chinese ? "检查精度" : "Accuracy Check";
+    case 37: return Chinese ? "精度校准" : "Accuracy Cali";
+    case 38: return Chinese ? "验证精度" : "Accuracy Verify";
+    case 39: return Chinese ? "喷嘴偏移校准" : "Nozzle Offset Cali";
+    case 40: return Chinese ? "高温热床调平" : "Hot Bed Leveling";
+    case 41: return Chinese ? "检查快拆机构" : "Quick Release Chk";
+    case 42: return Chinese ? "检查机门和盖板" : "Door/Cover Check";
+    case 43: return Chinese ? "激光校准" : "Laser Cali";
+    case 44: return Chinese ? "检查平台" : "Platform Check";
+    case 45: return Chinese ? "检查摄像头位置" : "Cam Position Chk";
+    case 46: return Chinese ? "摄像头校准" : "Camera Cali";
+    case 47: return Chinese ? "热床调平 1" : "Bed Leveling 1";
+    case 48: return Chinese ? "热床调平 2" : "Bed Leveling 2";
+    case 49: return Chinese ? "加热腔体" : "Heating Chamber";
+    case 50: return Chinese ? "冷却热床" : "Cooling Bed";
+    case 51: return Chinese ? "打印校准线" : "Cali Lines";
+    case 52: return Chinese ? "检查材料" : "Checking Material";
+    case 53: return Chinese ? "实景摄像头校准" : "Live Cam Cali";
+    case 54: return Chinese ? "等待热床就绪" : "Waiting for Bed";
+    case 55: return Chinese ? "检查材料位置" : "Material Pos Chk";
+    case 56: return Chinese ? "切刀偏移校准" : "Cutter Offset Cali";
+    case 57: return Chinese ? "测量表面" : "Measuring Surface";
+    case 58: return Chinese ? "温度预调节" : "Thermal Precond";
+    case 59: return Chinese ? "刀片归零" : "Homing Blade";
+    case 60: return Chinese ? "摄像头偏移校准" : "Camera Offset Cali";
+    case 61: return Chinese ? "刀片位置校准" : "Blade Pos Cali";
+    case 62: return Chinese ? "测试热端" : "Hotend Test";
+    case 63: return Chinese ? "等待腔温就绪" : "Chamber Temp Wait";
+    case 64: return Chinese ? "准备热端" : "Preparing Hotend";
+    case 65: return Chinese ? "喷嘴积料检测校准" : "Nozzle Clump Cali";
+    case 66: return Chinese ? "空气净化" : "Purifying Air";
+    case 67: return Chinese ? "旋转测量" : "Rotary Measure";
+    case 68: return Chinese ? "移至清料位置" : "Moving to Purge";
+    case 69: return Chinese ? "冷却喷嘴" : "Cooling Nozzle";
+    case 70: return Chinese ? "打印头居中" : "Centering Head";
+    case 71: return Chinese ? "圆弧拟合" : "Arc Fitting";
+    case 72: return Chinese ? "检测热端" : "Hotend Detect";
+    case 73: return Chinese ? "检查打印板对齐" : "Plate Align Chk";
+    case 74: return Chinese ? "检测异物" : "Foreign Object Chk";
+    case 75: return Chinese ? "检查热床底部" : "Bed Underside Chk";
+    case 76: return Chinese ? "预挤出" : "Pre-Extruding";
+    case 77: return Chinese ? "准备 AMS" : "Preparing AMS";
+    case 82: return Chinese ? "稳定热床温度" : "Stabilizing Bed";   // H3C
     default: return nullptr;
   }
 }
 
 // Substage label to show in place of the ETA line: only while RUNNING (prep and
 // mid-print filament swaps), NULL otherwise so the ETA/PAUSE/ERROR ladder wins.
+template<bool Chinese = false>
 inline const char* runningStageLabel(const BambuState& s) {
   if (s.gcodeStateId != GCODE_RUNNING) return nullptr;
-  return stgCurLabel(s.stgCur);
+  return stgCurLabel<Chinese>(s.stgCur);
 }
 
 
@@ -471,27 +474,29 @@ inline bool isCalibrationPrint(const BambuState& s) {
 // Friendly label for calibration jobs, mapped from the Studio wizard job
 // names (BambuStudio get_calib_mode_name). Returns NULL for normal prints.
 // "retration" is Bambu's own typo in the wizard job name, not ours.
+template<bool Chinese = false>
 inline const char* calibrationPrintLabel(const BambuState& s) {
   if (s.caliSubtask) {
     const char* n = s.subtaskName;
     if (strncmp(n, "pa_", 3) == 0 || strncmp(n, "auto_pa_", 8) == 0)
-      return "Flow Dynamics Calibration";
-    if (strncmp(n, "flow_rate_coarse", 16) == 0) return "Flow Rate Calibration (1/2)";
-    if (strncmp(n, "flow_rate_fine", 14) == 0)   return "Flow Rate Calibration (2/2)";
-    if (strncmp(n, "temp_tower", 10) == 0)       return "Temp Tower Calibration";
-    if (strncmp(n, "vol_speed", 9) == 0)         return "Volumetric Speed Calibration";
-    if (strncmp(n, "vfa_", 4) == 0)              return "VFA Calibration";
-    if (strncmp(n, "retration_", 10) == 0)       return "Retraction Calibration";
-    return "Calibration";
+      return Chinese ? "流量动态校准" : "Flow Dynamics Calibration";
+    if (strncmp(n, "flow_rate_coarse", 16) == 0) return Chinese ? "流量比例校准 (1/2)" : "Flow Rate Calibration (1/2)";
+    if (strncmp(n, "flow_rate_fine", 14) == 0)   return Chinese ? "流量比例校准 (2/2)" : "Flow Rate Calibration (2/2)";
+    if (strncmp(n, "temp_tower", 10) == 0)       return Chinese ? "温度塔校准" : "Temp Tower Calibration";
+    if (strncmp(n, "vol_speed", 9) == 0)         return Chinese ? "体积速度校准" : "Volumetric Speed Calibration";
+    if (strncmp(n, "vfa_", 4) == 0)              return Chinese ? "VFA 校准" : "VFA Calibration";
+    if (strncmp(n, "retration_", 10) == 0)       return Chinese ? "回抽校准" : "Retraction Calibration";
+    return Chinese ? "校准" : "Calibration";
   }
-  if (s.caliPrintType || s.caliGcodeFile) return "Calibration";
+  if (s.caliPrintType || s.caliGcodeFile) return Chinese ? "校准" : "Calibration";
   return NULL;
 }
 
 // Job name for display: friendly calibration label when the job is a
 // calibration print, raw subtask name otherwise.
+template<bool Chinese = false>
 inline const char* jobDisplayName(const BambuState& s) {
-  const char* cali = calibrationPrintLabel(s);
+  const char* cali = calibrationPrintLabel<Chinese>(s);
   return cali ? cali : s.subtaskName;
 }
 

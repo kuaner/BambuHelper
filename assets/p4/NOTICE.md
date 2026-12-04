@@ -26,8 +26,11 @@ BambuDroid dashboard; the C++ renderer is implemented for this project.
 ## P4 Sans bitmap fonts
 
 `p4_sans_20.vlw`, `p4_sans_24.vlw` and the small duration face are converted from
-Google Fonts' Noto Sans SC variable font at weight 400. They cover GB2312 plus
-UI punctuation (7,543 requested glyphs), use grayscale antialiasing, and are
+Google Fonts' Noto Sans SC variable font at weight 400. The 20px and 24px faces
+cover GB2312, UI punctuation and the upstream European character set. Missing
+Latin glyphs come from the project's Inter Regular (Copyright 2016 The Inter
+Project Authors, SIL Open Font License 1.1). Both source fonts use the license
+text in `docs/licenses/NotoSansSC-OFL.txt`. The faces use grayscale antialiasing and are
 loaded from flash with glyph lookup tables in PSRAM. Rare characters outside
 this subset are not guaranteed. Only P4 firmware embeds these fonts.
 

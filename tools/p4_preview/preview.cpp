@@ -9,10 +9,17 @@
 #include <vector>
 #include <filesystem>
 #include <cstdio>
-DisplaySettings dispSettings = {};
 P4UiSettings p4UiSettings;
 int main(int argc,char** argv) {
   const std::string output=argc>1?argv[1]:".cache/p4-preview";
+  const char* tag = argc > 2 ? argv[2] : "zh-CN";
+  auto& language = p4UiSettings.dispSettings.dashboardLanguage;
+  language = p4LanguageFromTag(tag, P4Language::English);
+  if (strcmp(tag, p4LanguageTag(language)) != 0) {
+    std::fprintf(stderr, "Usage: p4_preview [output-directory] [en|zh-CN]\n");
+    return 2;
+  }
+  p4UiSettings.netSettings.use24h = true;
   std::filesystem::create_directories(output);
   PrinterSlot p={};
   snprintf(p.config.name,sizeof(p.config.name),"演示打印机");
@@ -58,14 +65,26 @@ int main(int argc,char** argv) {
   // The remaining preview cases exercise both manually selected images.
   v.showCamera = true;
   lgfx::LGFX_Sprite frame; frame.setColorDepth(16); frame.createSprite(1024,600);
-  auto render=[&](const char* name) {
-    drawP4Dashboard(frame,p,v,1792937760,"192.0.2.30",true);
+  auto saveFrame=[&](const char* name) {
     std::ofstream out(output+"/"+name+".ppm",std::ios::binary);
     out<<"P6\n1024 600\n255\n";
     std::vector<lgfx::bgr888_t> row(1024);
     for(int y=0;y<600;++y) { frame.readRectRGB(0,y,1024,1,row.data()); out.write(reinterpret_cast<char*>(row.data()),row.size()*3); }
   };
+  auto render=[&](const char* name) {
+    drawP4Dashboard(frame,p,v,1792937760,"192.0.2.30",true);
+    saveFrame(name);
+  };
   using namespace p4ui;
+  p4UiSettings.netSettings.use24h = false;
+  render("dashboard-12h");
+  frame.fillScreen(0);
+  drawP4ClockPrintStatus(frame,p,1792937760);
+  saveFrame("clock-print-12h");
+  p4UiSettings.netSettings.use24h = true;
+  snprintf(p4UiSettings.gaugeLabels.bed,sizeof(p4UiSettings.gaugeLabels.bed),"Łóżko");
+  render("custom-label");
+  p4UiSettings.gaugeLabels.bed[0] = 0;
   render("dashboard-camera");
   {
     // Exercise the real LovyanGFX clipping path used on the panel. A sequence
