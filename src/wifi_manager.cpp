@@ -12,6 +12,7 @@
 #include <esp_heap_caps.h>
 #include <atomic>
 #if defined(BOARD_IS_WS_P4_7B)
+#include <esp_hosted_event.h>
 #include <esp_wifi.h>
 #include "p4_wifi_reboot_policy.h"
 #include "p4_wifi_restart.h"
@@ -37,6 +38,7 @@ static P4WifiOutage wifiOutage;
 static uint32_t onlineAddress = 0;
 static std::atomic<uint32_t> ipEvents{0};
 static std::atomic<uint32_t> associatedAt{0};
+static std::atomic<uint32_t> hostedTransportFailures{0};
 static uint32_t ipEventsBeforeRecovery = 0;
 static bool waitingForNewIp = false;
 static bool staStartPending = false;
@@ -508,6 +510,12 @@ void startWiFiDuringSplash() {
 
 void initWiFi() {
 #if defined(BOARD_IS_WS_P4_7B)
+  const esp_err_t eventResult = esp_event_handler_register(
+      ESP_HOSTED_EVENT, ESP_HOSTED_EVENT_TRANSPORT_FAILURE,
+      [](void*, esp_event_base_t, int32_t, void*) {
+        hostedTransportFailures.fetch_add(1, std::memory_order_relaxed);
+      }, nullptr);
+  if (eventResult != ESP_OK) Serial.printf("[wifi-recovery] transport_event_rc=%d\n", int(eventResult));
   // Arduino otherwise reconnects from its event task as the owner retries.
   WiFi.setAutoReconnect(false);
   if (strlen(wifiSSID) > 0) {
@@ -662,6 +670,17 @@ static void restartP4Station() {
                 int(stopped), int(stopEvent), int(staStartPending), int(connected),
                 (unsigned long)(millis() - startedAt));
 }
+
+static bool probeP4StationDriver() {
+  wifi_mode_t mode = WIFI_MODE_MAX;
+  const uint32_t before = hostedTransportFailures.load(std::memory_order_relaxed);
+  const esp_err_t result = esp_wifi_get_mode(&mode);
+  const bool transportFailure = hostedTransportFailures.load(std::memory_order_relaxed) != before;
+  const bool fault = p4WifiDriverFault(result, mode, transportFailure);
+  Serial.printf("[wifi-recovery] stage=driver_probe rc=%d mode=%u transport_failure=%d fault=%d\n",
+                int(result), unsigned(mode), int(transportFailure), int(fault));
+  return fault;
+}
 #endif
 
 void handleWiFi() {
@@ -708,39 +727,54 @@ void handleWiFi() {
   if (!wifiOutage.active) Serial.println("[wifi-recovery] stage=offline");
   wifiOutage.begin(now);
   static constexpr P4WifiRecoveryPolicy policy{
-    {P4_LOST_LINK_REBOOT_MS, P4_LINK_DEAD_REBOOT_MS,
-     WIFI_BACKOFF_PHASE3_START + P4_LINK_DEAD_REBOOT_MIN_ATTEMPTS},
+    {P4_WIFI_LOST_LINK_PROBE_MS, P4_WIFI_STARTUP_PROBE_MS, P4_WIFI_DRIVER_PROBE_MIN_ATTEMPTS},
     P4_WIFI_DHCP_WAIT_MS, P4_WIFI_STA_RESTART_MS, P4_WIFI_STARTUP_STA_MS,
   };
   const auto action = policy.next(wifiOutage, now, reconnectInterval(wifiOutage.attempts),
                                   associated, associationTime, p4OtaActive());
-  if (action == P4WifiAction::Wait || !p4TryStartWifiRecovery()) return;
-  if (const uint32_t recoveredIp = p4WifiAddress()) {
+  if (action == P4WifiAction::Wait) return;
+  if (!p4TryStartWifiRecovery()) {
+    wifiOutage.driverFailures.clear();
+    return;
+  }
+  uint32_t recoveredIp = p4WifiAddress();
+  bool driverFault = false;
+  if (!recoveredIp && action == P4WifiAction::ProbeDriver) {
+    const uint32_t ipEventsBeforeProbe = ipEvents.load(std::memory_order_acquire);
+    driverFault = probeP4StationDriver();
+    // The synchronous RPC can outlast association or receipt of a new lease.
+    recoveredIp = p4WifiAddress();
+    const uint32_t latestAssociation = associatedAt.load(std::memory_order_acquire);
+    if (!recoveredIp && (ipEvents.load(std::memory_order_acquire) != ipEventsBeforeProbe ||
+                         latestAssociation != associationTime ||
+                         policy.waitingForDhcp(WiFi.STA.connected(), latestAssociation, millis()))) {
+      wifiOutage.driverFailures.clear();
+      wifiOutage.lastAttempt = millis();
+      p4FinishWifiRecovery();
+      return;
+    }
+  }
+  if (recoveredIp) {
     p4FinishWifiRecovery();
     p4WifiServiceOnline(recoveredIp);
     return;
   }
-  switch (action) {
-    case P4WifiAction::Connect: {
-      const bool connected = beginStaConnectAttempt();
-      Serial.printf("[wifi-recovery] stage=connect attempt=%u reason=%u connect=%d\n",
-                    wifiOutage.attempts + 1, unsigned(staLastReason.load()), int(connected));
-      break;
-    }
-    case P4WifiAction::RestartStation:
-      restartP4Station();
-      break;
-    case P4WifiAction::Reboot: {
-      const uint32_t offlineMs = now - wifiOutage.since;
-      Serial.printf("[wifi-recovery] stage=reboot offline_ms=%lu attempts=%u station_restart_attempted=%d\n",
-                    (unsigned long)offlineMs, wifiOutage.attempts, int(wifiOutage.stationRestarted));
-      Serial.flush();
-      p4WifiRecordRestart(offlineMs, wifiOutage.attempts, wifiOutage.stationRestarted);
-      ESP.restart();
-      return;
-    }
-    case P4WifiAction::Wait:
-      break;
+  if (action == P4WifiAction::ProbeDriver && wifiOutage.confirmDriverFault(driverFault, millis())) {
+    const uint32_t offlineMs = millis() - wifiOutage.since;
+    Serial.printf("[wifi-recovery] stage=reboot offline_ms=%lu attempts=%u station_restart_attempted=%d cause=driver_probe\n",
+                  (unsigned long)offlineMs, wifiOutage.attempts, int(wifiOutage.stationRestarted));
+    Serial.flush();
+    p4WifiRecordRestart(offlineMs, wifiOutage.attempts, wifiOutage.stationRestarted);
+    ESP.restart();
+    return;
+  }
+  if (action == P4WifiAction::RestartStation) {
+    restartP4Station();
+  } else {
+    const bool connected = beginStaConnectAttempt();
+    if (connected) wifiOutage.driverFailures.clear(); // C6 accepted a new STA connect request
+    Serial.printf("[wifi-recovery] stage=connect attempt=%u reason=%u connect=%d\n",
+                  wifiOutage.attempts + 1, unsigned(staLastReason.load()), int(connected));
   }
   wifiOutage.attempted(action, millis());
   p4FinishWifiRecovery();

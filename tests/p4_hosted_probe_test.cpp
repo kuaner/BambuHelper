@@ -3,12 +3,12 @@
 #include "p4_wifi_reboot_policy.h"
 #include <cassert>
 #include <cstdint>
+#include <initializer_list>
 
 namespace {
 using Action = P4WifiAction;
 constexpr P4WifiRecoveryPolicy policy{
-  {P4_LOST_LINK_REBOOT_MS, P4_LINK_DEAD_REBOOT_MS,
-   WIFI_BACKOFF_PHASE3_START + P4_LINK_DEAD_REBOOT_MIN_ATTEMPTS},
+  {P4_WIFI_LOST_LINK_PROBE_MS, P4_WIFI_STARTUP_PROBE_MS, P4_WIFI_DRIVER_PROBE_MIN_ATTEMPTS},
   P4_WIFI_DHCP_WAIT_MS, P4_WIFI_STA_RESTART_MS, P4_WIFI_STARTUP_STA_MS,
 };
 
@@ -91,7 +91,7 @@ void testDhcpAndConfirmedStaleAssociation() {
   assert(!outage.stationRestartRequested);
 }
 
-void testStartupGraceAndReboot() {
+void testStartupGraceBeforeDriverProbe() {
   P4WifiOutage outage;
   outage.begin(0);
   for (uint32_t now = 0; now <= 30000; now += 10000)
@@ -101,25 +101,95 @@ void testStartupGraceAndReboot() {
   assert(policy.next(outage, P4_WIFI_STARTUP_STA_MS, 30000, false, 0, false) == Action::RestartStation);
   outage.attempted(Action::RestartStation, P4_WIFI_STARTUP_STA_MS);
   const uint32_t retryMs = WIFI_BACKOFF_PHASE3_MS;
-  assert(policy.next(outage, P4_LINK_DEAD_REBOOT_MS, retryMs, false, 0, false) == Action::Connect);
-  assert(policy.next(outage, P4_LINK_DEAD_REBOOT_MS, retryMs, false, 0, true) == Action::Wait);
+  assert(policy.next(outage, P4_WIFI_STARTUP_PROBE_MS, retryMs, false, 0, false) == Action::Connect);
+  assert(policy.next(outage, P4_WIFI_STARTUP_PROBE_MS, retryMs, false, 0, true) == Action::Wait);
 
-  while (outage.attempts < policy.reboot.minimumAttempts)
+  while (outage.attempts < policy.driverProbe.minimumAttempts)
     outage.attempted(Action::Connect, outage.lastAttempt + retryMs);
-  assert(policy.next(outage, P4_LINK_DEAD_REBOOT_MS - 1, retryMs, false, 0, false) == Action::Connect);
+  assert(policy.next(outage, P4_WIFI_STARTUP_PROBE_MS - 1, retryMs, false, 0, false) == Action::Connect);
   // A connection just started when the deadline expires must get a chance.
-  outage.attempted(Action::Connect, P4_LINK_DEAD_REBOOT_MS - 1);
-  const uint32_t deadline = P4_LINK_DEAD_REBOOT_MS - 1 + retryMs;
+  outage.attempted(Action::Connect, P4_WIFI_STARTUP_PROBE_MS - 1);
+  const uint32_t deadline = P4_WIFI_STARTUP_PROBE_MS - 1 + retryMs;
   assert(policy.next(outage, deadline - 1, retryMs, false, 0, false) == Action::Wait);
   const uint32_t associatedAt = deadline - 1000;
   assert(policy.next(outage, deadline, retryMs, true, associatedAt, false) == Action::Wait);
   assert(policy.next(outage, deadline, retryMs, false, 0, true) == Action::Wait);
-  assert(policy.next(outage, deadline, retryMs, false, 0, false) == Action::Reboot);
+  assert(policy.next(outage, deadline, retryMs, false, 0, false) == Action::ProbeDriver);
+  const bool transportFault = p4WifiDriverFault(ESP_FAIL, WIFI_MODE_MAX, true);
+  assert(!outage.confirmDriverFault(transportFault, deadline));
+  outage.attempted(Action::ProbeDriver, deadline);
+  assert(policy.next(outage, deadline + retryMs - 1, retryMs, false, 0, false) == Action::Wait);
+  assert(policy.next(outage, deadline + retryMs, retryMs, false, 0, false) == Action::ProbeDriver);
+  assert(outage.confirmDriverFault(transportFault, deadline + retryMs));
 
-  const unsigned minimum = policy.reboot.minimumAttempts;
-  assert(!policy.reboot.due(P4_LOST_LINK_REBOOT_MS - 1, minimum, true, false));
-  assert(policy.reboot.due(P4_LOST_LINK_REBOOT_MS, minimum, true, false));
-  assert(!policy.reboot.due(P4_LOST_LINK_REBOOT_MS, minimum - 1, true, false));
+  const unsigned minimum = policy.driverProbe.minimumAttempts;
+  assert(!policy.driverProbe.due(P4_WIFI_LOST_LINK_PROBE_MS - 1, minimum, true));
+  assert(policy.driverProbe.due(P4_WIFI_LOST_LINK_PROBE_MS, minimum, true));
+  assert(!policy.driverProbe.due(P4_WIFI_LOST_LINK_PROBE_MS, minimum - 1, true));
+}
+
+void testLongOutageWithResponsiveDriver(bool previouslyOnline, bool associated) {
+  P4WifiOutage outage;
+  if (previouslyOnline) outage.connected();
+  outage.begin(0);
+  uint32_t associatedAt = 0;
+  unsigned restarts = 0, probes = 0;
+  // Without association this covers a missing AP or rejected credentials.
+  // With association, DHCP never gives the station an address.
+  for (uint32_t now = 0; now <= 6 * 60 * 60 * 1000; now += 1000) {
+    const auto action = policy.next(outage, now, WIFI_BACKOFF_PHASE3_MS, associated, associatedAt, false);
+    if (action == Action::Wait) continue;
+    if (action == Action::RestartStation) ++restarts;
+    if (action == Action::ProbeDriver) {
+      ++probes;
+      assert(restarts == 1);
+      assert(!outage.confirmDriverFault(p4WifiDriverFault(ESP_OK, WIFI_MODE_STA, false), now));
+    }
+    outage.attempted(action, now);
+    associatedAt = now;
+  }
+  assert(restarts == 1 && probes > 300);
+  outage.connected();
+  assert(!outage.active && outage.hadIp);
+}
+
+void testPostRestartEvidence() {
+  for (auto mode : {WIFI_MODE_STA, WIFI_MODE_APSTA, WIFI_MODE_MAX})
+    assert(!p4WifiDriverFault(ESP_OK, mode, true));
+  for (auto mode : {WIFI_MODE_NULL, WIFI_MODE_AP, WIFI_MODE_NAN})
+    assert(p4WifiDriverFault(ESP_OK, mode, false));
+  for (auto error : {ESP_ERR_WIFI_NOT_CONNECT, ESP_ERR_WIFI_CONN, ESP_ERR_INVALID_ARG, ESP_ERR_NO_MEM})
+    assert(!p4WifiDriverFault(error, WIFI_MODE_MAX, true));
+  assert(!p4WifiDriverFault(ESP_FAIL, WIFI_MODE_MAX, false));
+  assert(p4WifiDriverFault(ESP_FAIL, WIFI_MODE_MAX, true));
+  for (auto error : {ESP_ERR_TIMEOUT, ESP_ERR_WIFI_TIMEOUT, ESP_ERR_WIFI_NOT_INIT})
+    assert(p4WifiDriverFault(error, WIFI_MODE_MAX, false));
+
+  P4WifiOutage outage;
+  outage.begin(0);
+  assert(!outage.confirmDriverFault(true, 0));
+  assert(!outage.confirmDriverFault(true, 60000));
+  outage.attempted(Action::RestartStation, 61000);
+  assert(!outage.confirmDriverFault(true, 120000));
+  assert(!outage.confirmDriverFault(false, 180000)); // responsive or inconclusive RPC
+  assert(!outage.confirmDriverFault(true, 240000));
+  assert(policy.next(outage, 241000, 60000, false, 0, true) == Action::Wait); // OTA
+  assert(!outage.confirmDriverFault(true, 300000));
+  assert(policy.next(outage, 301000, 60000, true, 300000, false) == Action::Wait); // DHCP
+  assert(!outage.confirmDriverFault(true, 360000));
+  assert(!outage.confirmDriverFault(true, 380000)); // same burst of failures
+  assert(outage.confirmDriverFault(true, 420000));
+
+  assert(!outage.confirmDriverFault(true, 480000));
+  assert(!outage.confirmDriverFault(true, 800000)); // previous observation expired
+  outage.connected();
+  outage.begin(820000);
+  outage.attempted(Action::RestartStation, 830000);
+  assert(!outage.confirmDriverFault(true, 900000));
+  outage.reset(); // new settings
+  outage.begin(910000);
+  outage.attempted(Action::RestartStation, 920000);
+  assert(!outage.confirmDriverFault(true, 970000));
 }
 
 void testOutageAcrossMillisRollover() {
@@ -144,6 +214,10 @@ int main() {
   testProbeEvidence();
   testPreviouslyOnlineRecovery();
   testDhcpAndConfirmedStaleAssociation();
-  testStartupGraceAndReboot();
+  testStartupGraceBeforeDriverProbe();
+  for (bool previouslyOnline : {false, true})
+    for (bool associated : {false, true})
+      testLongOutageWithResponsiveDriver(previouslyOnline, associated);
+  testPostRestartEvidence();
   testOutageAcrossMillisRollover();
 }

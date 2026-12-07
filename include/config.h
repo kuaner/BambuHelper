@@ -117,9 +117,9 @@
 #define P4_WIFI_DHCP_WAIT_MS          30000  // give an associated STA time to get IPv4
 #define P4_WIFI_STA_RESTART_MS        90000  // restart the C6 Wi-Fi driver after sustained loss
 #define P4_WIFI_STARTUP_STA_MS       180000  // longer grace period before the first connection
-#define P4_LOST_LINK_REBOOT_MS       300000  // previously working link: reboot after 5 min without an IP
-#define P4_LINK_DEAD_REBOOT_MS       900000  // no IP at all for 15 min -> reboot (power-cycle recovery)
-#define P4_LINK_DEAD_REBOOT_MIN_ATTEMPTS 3   // ...and at least this many phase-3 reconnects ran
+#define P4_WIFI_LOST_LINK_PROBE_MS   300000  // start checking the C6 driver after sustained loss
+#define P4_WIFI_STARTUP_PROBE_MS     900000  // allow extra time if the board has never obtained IPv4
+#define P4_WIFI_DRIVER_PROBE_MIN_ATTEMPTS (WIFI_BACKOFF_PHASE3_START + 3)
 // AP-fallback hint: below WEAK the failure is blamed on signal outright; below
 // MARGINAL only when the AP never rejected the password.
 #define WIFI_RSSI_WEAK            -85

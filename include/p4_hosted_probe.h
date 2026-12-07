@@ -1,8 +1,7 @@
 #pragma once
 #include <cstdint>
 
-// A broker failure is not a Wi-Fi failure. Require two separate failures of a
-// C6 control RPC before requesting a wireless rebuild, and discard old evidence.
+// Count two separate failures of a C6 control probe within one recovery stage.
 class P4HostedProbeEvidence {
  public:
   void clear() { pending_ = false; }

@@ -172,10 +172,18 @@ class P4RuntimeArchitectureTests(unittest.TestCase):
         wifi = (ROOT / "src/wifi_manager.cpp").read_text()
         dispatch = wifi.index("const auto action = policy.next")
         recovery = wifi[dispatch:wifi.index("#else", dispatch)]
-        self.assertLess(recovery.index("!p4TryStartWifiRecovery()"), recovery.index("switch (action)"))
-        reboot = recovery[recovery.index("case P4WifiAction::Reboot:"):recovery.index("case P4WifiAction::Wait:")]
-        self.assertIn("ESP.restart()", reboot)
+        probe = recovery.index("driverFault = probeP4StationDriver()")
+        self.assertLess(recovery.index("!p4TryStartWifiRecovery()"), probe)
+        self.assertLess(recovery.index("action == P4WifiAction::ProbeDriver"), probe)
+        confirm = recovery.index("wifiOutage.confirmDriverFault(driverFault, millis())")
+        for check in ("recoveredIp = p4WifiAddress()", "!= ipEventsBeforeProbe", "policy.waitingForDhcp(", "if (recoveredIp)"):
+            self.assertIn(check, recovery[probe:confirm])
+        reboot = recovery[confirm:recovery.index("ESP.restart()")]
+        self.assertIn("p4WifiRecordRestart(", reboot)
         self.assertNotIn("p4FinishWifiRecovery()", reboot)
+        self.assertLess(recovery.index("ESP.restart()"), recovery.index("beginStaConnectAttempt()"))
+        self.assertLess(recovery.index("beginStaConnectAttempt()"), recovery.index("wifiOutage.attempted(action"))
+        self.assertIn("if (connected) wifiOutage.driverFailures.clear()", recovery)
         web = (ROOT / "src/web_server.cpp").read_text()
         upload = web[web.index("static void handleOtaUpload()"):web.index("static void handleOtaFinish()")]
         self.assertLess(upload.index("!p4TryStartOta()"), upload.index("Update.begin("))
