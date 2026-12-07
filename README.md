@@ -3,7 +3,7 @@
 面向 **Waveshare ESP32-P4-WIFI6-Touch-LCD-7B** 的 Bambu Lab 打印机触控看板。
 在 1024 × 600 屏幕上查看打印进度、AMS 耗材和定时更新的云端实景。看板支持简体中文和 English。
 
-[下载 v4.2.1 固件](https://github.com/kuaner/BambuHelper/releases/tag/v4.2.1) · [选择芯片版本与刷机方式](#构建与刷机)
+[下载 v4.2.2 固件](https://github.com/kuaner/BambuHelper/releases/tag/v4.2.2) · [选择芯片版本与刷机方式](#构建与刷机)
 
 这个分支按 P4 的显示、内存和交互需求独立演进，不维护原项目的小屏设备与旧版布局。
 打印机状态来自 Bambu Lab MQTT；项目不提供切片、打印控制或摄像头直播功能。
@@ -108,12 +108,12 @@ microSD、板载摄像头采集、RS485、CAN 和麦克风不属于当前看板�
 普通看板和下表的云实景版均使用 **Arduino-ESP32 `4.0.0`、ESP-IDF `6.1.1` 和官方配套的 ESP-Hosted `2.13.1`**。无线驱动包含共享 DMA 池释放和 SDIO 接收计数修复。
 从源码构建需要 Python 3.10–3.14 和 PlatformIO。云实景版还需要 Git、CMake 和 Ninja 来编译实景客户端使用的 Mbed TLS `3.6.8`。MQTT 和 HTTPS 使用 SDK 自带的 TLS 库。
 
-| 芯片 / 功能 | PlatformIO 环境 | v4.2.1 发布附件 |
+| 芯片 / 功能 | PlatformIO 环境 | v4.2.2 发布附件 |
 | --- | --- | --- |
-| Rev1.3 / pre-v3，云端实景 | `ws_p4_lcd_7b_rev1_camera` | [Full.bin](https://github.com/kuaner/BambuHelper/releases/download/v4.2.1/BambuHelper-ws_p4_lcd_7b_rev1_camera-v4.2.1-Full.bin) · [ota.bin](https://github.com/kuaner/BambuHelper/releases/download/v4.2.1/BambuHelper-ws_p4_lcd_7b_rev1_camera-v4.2.1-ota.bin) |
-| Rev3.1+，云端实景 | `ws_p4_lcd_7b_camera` | [Full.bin](https://github.com/kuaner/BambuHelper/releases/download/v4.2.1/BambuHelper-ws_p4_lcd_7b_camera-v4.2.1-Full.bin) · [ota.bin](https://github.com/kuaner/BambuHelper/releases/download/v4.2.1/BambuHelper-ws_p4_lcd_7b_camera-v4.2.1-ota.bin) |
+| Rev1.3 / pre-v3，云端实景 | `ws_p4_lcd_7b_rev1_camera` | [Full.bin](https://github.com/kuaner/BambuHelper/releases/download/v4.2.2/BambuHelper-ws_p4_lcd_7b_rev1_camera-v4.2.2-Full.bin) · [ota.bin](https://github.com/kuaner/BambuHelper/releases/download/v4.2.2/BambuHelper-ws_p4_lcd_7b_rev1_camera-v4.2.2-ota.bin) |
+| Rev3.1+，云端实景 | `ws_p4_lcd_7b_camera` | [Full.bin](https://github.com/kuaner/BambuHelper/releases/download/v4.2.2/BambuHelper-ws_p4_lcd_7b_camera-v4.2.2-Full.bin) · [ota.bin](https://github.com/kuaner/BambuHelper/releases/download/v4.2.2/BambuHelper-ws_p4_lcd_7b_camera-v4.2.2-ota.bin) |
 
-可用发布页的校验文件核对下载的镜像。[SHA256SUMS.txt](https://github.com/kuaner/BambuHelper/releases/download/v4.2.1/SHA256SUMS.txt)
+可用发布页的校验文件核对下载的镜像。[SHA256SUMS.txt](https://github.com/kuaner/BambuHelper/releases/download/v4.2.2/SHA256SUMS.txt)
 
 正式发布时，在 `main` 更新 `FW_VERSION` 后推送同名 `vX.Y.Z` tag。GitHub Actions 会自动编译两种芯片版本，生成 Full / OTA 与 SHA256 校验文件，并创建 GitHub Release；无需手动上传固件。
 
@@ -152,7 +152,7 @@ HMS 提醒按当前打印机的机型筛选和查找说明。X2D 会滤掉换料
 在 Rev1.3 实板上，用诊断构建主动断开看板的 Wi-Fi 后，4.15 秒重新取得 IPv4。随后触发 C6 的 STA 驱动重启，4.41 秒再次取得 IPv4。两次恢复期间看板持续运行。路由器持续不可用及长时间运行仍待验证。
 实测后已保留配置刷入 `v4.2.1` 正式源码构建，四段写入及新应用启动记录均已核实。
 
-当前源码收紧了整机重启条件。路由器关闭、密码错误或 DHCP 长时间没有分配地址时，看板持续退避重连。尝试重启 C6 的 STA 驱动后，只有两次独立的控制查询都确认驱动异常，应用才会重启看板。
+`v4.2.2` 收紧了整机重启条件。路由器关闭、密码错误或 DHCP 长时间没有分配地址时，看板持续退避重连。尝试重启 C6 的 STA 驱动后，只有两次独立的控制查询都确认驱动异常，应用才会重启看板。
 [无线恢复与诊断](docs/P4-INSTALL-AND-PROVISION.md#等待网络与自动重启)
 
 已用合成数据分别渲染 24 张英文和 24 张简体中文看板画面，覆盖自定义仪表标签和 12/24 小时制。实板切换语言和重启后恢复选择仍待实测。
